@@ -40,6 +40,12 @@ present_queries:
 exact_symbol:
   query: '"AAFParseError"'
   expect_source_type: repo-doc
+  # Optional. How deep the expected source type may sit: 1 means it must be the
+  # top hit (the default); 3 means anywhere in the top three. A repo doc that
+  # mentions an identifier twice is out-mentioned by any transcript that spent
+  # an afternoon on it, so "near the top" is the property that survives corpus
+  # growth. Loosen only after seeing the ranking, not to make a red run green.
+  expect_within_top: 1
 
 # A string that lives only in a tool-event header (a command line, a file
 # path from a tool call). Proves exact identifiers never depend on embeddings.

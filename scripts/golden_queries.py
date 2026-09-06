@@ -310,8 +310,16 @@ def main() -> int:
               f"matched_by={r2a[0].matched_by}")
         want = sym.get("expect_source_type")
         if want:
-            check(f"top hit is a {want}", r2a[0].source_type == want,
-                  f"got {r2a[0].source_type}")
+            # `expect_within_top` (default 1) lets a corpus say "a repo-doc must
+            # be in the top N" rather than "must be first". An exact identifier
+            # that a project's docs mention twice will be out-mentioned by any
+            # transcript that debugged it for an afternoon; that the doc stays
+            # near the top is the durable property, first place is not.
+            within = int(sym.get("expect_within_top", 1))
+            top = r2a[:within]
+            check(f"a {want} is within the top {within}",
+                  any(r.source_type == want for r in top),
+                  f"got {[r.source_type for r in top]}")
         check("top hit is confident", r2a[0].confidence >= 0.9,
               f"confidence={r2a[0].confidence:.2f}")
 
