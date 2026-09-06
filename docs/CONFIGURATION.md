@@ -90,6 +90,26 @@ Historical project names mapped to the project they belong to. A repo that was r
 
 `INDEX.md`'s alias columns do the same job and are folded in on top; this key exists so a rename is covered even before anyone writes the `INDEX.md` row.
 
+## `json_documents`
+
+```yaml
+json_documents:
+  - "**/data/editions/*.json"
+```
+
+Globs, relative to a source root, naming JSON files that are *documents*: a generated edition, an export whose records are the project's output. Only Markdown is indexed by default, so a project whose work is data can look to the index like a project that produces nothing. A matching file is rendered generically — every string value long enough to carry meaning, under a heading per top-level key, with ids, URLs and image geometry dropped — then redacted and chunked like any other document and stored as `source_type = data-doc`. The date comes from the filename, then a top-level date field, then mtime. Nothing else with a `.json` suffix is walked, because almost every JSON file in a repository is a lockfile or a config. `**` spans directories; `*` does not. A declared file that is not valid JSON is an indexer error, not a silent skip. Default: empty, and the report says `not configured` for the source.
+
+## `staleness.content_streams`
+
+```yaml
+staleness:
+  content_streams:
+    MyProject:
+      - "site/data/editions/*.json"
+```
+
+A project's *content stream*: files that are its output rather than changes to it. Keyed by the project's notes-directory name (matched case-insensitively), globs relative to the project's top-level directory — so one list covers a repo nested inside an umbrella repo. Stream files are indexed and searchable like anything else (declare them in `json_documents` if they are JSON), but the staleness check does not count a commit touching only stream paths, or an uncommitted stream file, against the curated notes: an edition landing every other day is the project *working*, not the project *changing*, and a check that is always red gets ignored. The entry still reports how many stream files arrived. Declared, never inferred from a file type: a project whose work *is* data must not be blinded by a rule that JSON does not count. Default: empty.
+
 ## What is *not* in this file
 
 - **Ranking and confidence constants** live in `src/lexiconlocal/search.py`, deliberately: they were measured against a corpus and changing one is a calibration task, not a configuration choice. `OPERATIONS.md` lists them.

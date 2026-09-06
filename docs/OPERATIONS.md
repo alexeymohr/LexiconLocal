@@ -68,6 +68,8 @@ The notes' own date is the data repo's last commit touching `projects/<name>/` �
 
 The same answer reaches the places the harm lands: `lexicon_search` and `lexicon_read` prepend a `NOTE:` line when a returned curated note belongs to a stale project, and the `SessionEnd` hook asks about the project the ending session belongs to, writes `index/state/stale-notes.json`, and raises a local notification when a project *becomes* stale — at most once per project per day. A probe that fails or runs long degrades to silence in the MCP tools, never to an error.
 
+A project whose output is files — a generated edition every other day — declares them as a **content stream** (`staleness.content_streams` in `CONFIGURATION.md`). They are captured and searchable; the check reports them and does not count them, so the project is not stale forever for doing its job.
+
 Known bounds, stated rather than hidden: a session that commits its notes early and keeps working is under-counted; notes committed by the nightly safety-net sync are dated at the sync, not at the write, so a session started between the two is suppressed for that one day; deleted-but-uncommitted files carry no mtime and are not counted until committed.
 
 ## The leak guard

@@ -25,6 +25,21 @@
 - **UNKNOWN is a state.** A project whose repo cannot be found, is not a git
   repository, or no longer exists is reported as such, never as fresh.
 
+### Added — data files as documents
+
+- **`json_documents`** in `config.yaml` declares JSON files that are documents
+  rather than config. They are rendered generically (strings under a heading
+  per top-level key; ids, URLs and image geometry dropped), redacted, chunked
+  and stored as `source_type = data-doc`, dated from the filename or a top-level
+  date field. Nothing else with a `.json` suffix is walked. A declared file that
+  is not valid JSON is an indexer error. `PIPELINE_VERSION` 8: a re-parse, not a
+  re-embed; nothing already stored changes.
+- **`staleness.content_streams`** declares a project's output files. They are
+  captured, and their arrival is reported by the staleness check but never
+  counted against the notes. A repo nested inside a project's umbrella repo is
+  probed on its own and no longer shows as an untracked directory of the outer
+  one.
+
 ### Added — the answer reaches the point of reading
 
 - `lexicon_search` and `lexicon_read` prepend one `NOTE:` line when a returned
