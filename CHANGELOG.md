@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### Fixed — curated notes did not know they were stale
+
+- **`lexicon distill --stale` now reads the project's repo.** It compared indexed
+  document dates, so a commit that touched no Markdown was invisible, and the
+  notes' own date was a file mtime, so any tool that rewrote a note file it did
+  not change made the project look freshly distilled. The notes are now dated by
+  the data repo's last commit touching them (or the mtime of uncommitted edits),
+  and what has happened since is read from git at query time: commits on any
+  local branch, uncommitted paths newer than the notes, and sessions that
+  *started* after the notes. Nothing from a live repo's history is stored; the
+  index stays rebuildable from the data repo's files alone. No
+  `PIPELINE_VERSION` bump; nothing stored changes.
+- **The seven-day threshold is gone.** It existed only to hide the distillation
+  session's own transcript. A session now counts only if it started after the
+  notes, which suppresses exactly that and nothing else. `STALE_NOTES_DAYS` is 0
+  and remains a parameter.
+- **Noise filters, tested.** Commits touching only `CLAUDE.md`, `AGENTS.md` or
+  `.claude/` are convention maintenance, not project work; uncommitted paths the
+  index would exclude do not count. Stashes and tool checkpoint refs are not
+  walked (`--branches`, not `--all`); linked worktrees are.
+- **UNKNOWN is a state.** A project whose repo cannot be found, is not a git
+  repository, or no longer exists is reported as such, never as fresh.
+
+### Added — the answer reaches the point of reading
+
+- `lexicon_search` and `lexicon_read` prepend one `NOTE:` line when a returned
+  curated note belongs to a stale project, in the register of the absent-topic
+  banner. Probed once per response with a time budget and a short cache; any
+  failure degrades to silence.
+- The `SessionEnd` hook asks about the ending session's project, records the
+  answer under `index/state/`, and raises a local notification when a project
+  *becomes* stale, at most once per project per day.
+- `lexicon distill --stale --project <name-or-path>` and `--record`.
+- The report and the dashboard show the three states with what is behind each.
+
 ## 0.3.2
 
 Privacy hardening and stronger regression coverage. No reindex; nothing stored
