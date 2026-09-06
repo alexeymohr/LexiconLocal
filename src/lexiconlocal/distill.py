@@ -268,6 +268,8 @@ class StaleEntry:
     newest_commit: dict | None = None
     repos: list[str] = field(default_factory=list)
     reason: str | None = None
+    #: Content-stream files seen since the notes: reported, never counted.
+    stream_files: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -285,6 +287,7 @@ class StaleEntry:
             "newest_commit": self.newest_commit,
             "repos": list(self.repos),
             "reason": self.reason,
+            "stream_files": self.stream_files,
         }
 
     def summary(self) -> str:
@@ -299,6 +302,8 @@ class StaleEntry:
         text = ", ".join(parts) + f" since the notes ({self.notes_date}, {self.notes_signal})"
         if self.newest_commit:
             text += f"; newest {self.newest_commit['date']} \"{self.newest_commit['subject']}\""
+        if self.stream_files:
+            text += f"; {self.stream_files} content-stream file(s) captured, not counted"
         return text
 
 
@@ -363,7 +368,12 @@ def stale_notes(
             notes_date = since.date().isoformat()
 
             repos = S.resolve_repos(cfg, conn, names)
-            activities = [S.repo_activity(cfg, r, since) for r in repos]
+            streams = [g for n in names for g in cfg.content_streams.get(n, [])]
+            activities = [
+                S.repo_activity(cfg, r, since, streams=streams,
+                                repo_prefix=S.repo_prefix(cfg, r))
+                for r in repos
+            ]
             probed = [a for a in activities if a.error is None]
             failed = [a for a in activities if a.error is not None]
 
@@ -380,6 +390,7 @@ def stale_notes(
             sig = S.sessions_after(conn, names, since, repo_resolved=True)
             commits = sum(len(a.commits) for a in probed)
             uncommitted = sum(len(a.uncommitted) for a in probed)
+            stream_files = sum(a.stream_files for a in probed)
             newest_commits = [a.newest_commit for a in probed if a.newest_commit]
             newest_commit = max(newest_commits, key=lambda c: c.ts) if newest_commits else None
 
@@ -401,6 +412,8 @@ def stale_notes(
             status = STATUS_STALE if happened and gap >= threshold else STATUS_CURRENT
             if status == STATUS_CURRENT and not include_current:
                 continue
+            if not happened:
+                latest, gap = None, 0
             out.append(StaleEntry(
                 pdir_name, status, notes_date,
                 latest.date().isoformat() if latest else None, gap, sig.newer_docs,
@@ -410,6 +423,7 @@ def stale_notes(
                     {"date": newest_commit.ts.astimezone(_tz.utc).date().isoformat(),
                      "subject": newest_commit.subject} if newest_commit else None),
                 repos=[str(a.repo) for a in probed], reason=reason,
+                stream_files=stream_files,
             ))
     finally:
         conn.close()

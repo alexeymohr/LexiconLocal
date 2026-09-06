@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from .config import Config
+from .config import Config, glob_match
 
 #: Seconds any single git invocation may take before it is treated as a
 #: failed probe. Every probe degrades to a reported error, never a hang.
@@ -51,6 +51,11 @@ POINTER_BASENAMES = frozenset({"CLAUDE.md", "AGENTS.md"})
 
 #: A directory whose entire subtree is agent configuration, not the project.
 POINTER_DIRS = frozenset({".claude"})
+
+#: Source types whose documents live inside the project's repo. When the repo
+#: resolved, git accounts for them and their `doc_date` (an mtime fallback that
+#: a checkout resets) is not used as a signal.
+IN_REPO_SOURCES = frozenset({"repo-doc", "data-doc"})
 
 #: `git status` codes for a path that no longer exists on disk. There is no
 #: mtime to compare against the notes, so deletions are not counted; a commit
@@ -275,6 +280,10 @@ class RepoActivity:
     repo: Path
     commits: list[Commit] = field(default_factory=list)
     uncommitted: list[str] = field(default_factory=list)
+    #: Files that belong to the project's declared content stream -- its
+    #: output, not changes to it -- seen in commits or uncommitted since the
+    #: notes. Reported, never counted against the notes.
+    stream_files: int = 0
     error: str | None = None
 
     @property
@@ -282,7 +291,40 @@ class RepoActivity:
         return max(self.commits, key=lambda c: c.ts) if self.commits else None
 
 
-def repo_activity(cfg: Config, repo: Path, since: datetime) -> RepoActivity:
+def is_content_stream(patterns: list[str], rel_paths: list[str]) -> bool:
+    """True when every path is in the project's declared content stream.
+
+    A generated edition landing every other day is the project *working*,
+    not the project *changing*: the notes describe how editions are made and
+    are not wrong because another one exists. The index still captures each
+    one; this only keeps them from reading as drift. Declared per project in
+    `config.yaml` (`staleness.content_streams`), never inferred from a file
+    type -- a project whose work *is* data must not be blinded by a rule
+    that JSON does not count.
+    """
+    if not patterns or not rel_paths:
+        return False
+    return all(any(glob_match(g, p) for g in patterns) for p in rel_paths)
+
+
+def _in_stream(patterns: list[str], rel_path: str, repo_prefix: str) -> bool:
+    return any(glob_match(g, f) for g in patterns for f in _stream_candidates(rel_path, repo_prefix))
+
+
+def _stream_candidates(rel_path: str, repo_prefix: str) -> list[str]:
+    """The forms a pattern may name a path in: relative to the repo it is in,
+    and relative to the project's top-level directory when the repo is nested
+    inside it, so one pattern list covers a project of several repos."""
+    forms = [rel_path]
+    if repo_prefix:
+        forms.append(f"{repo_prefix}/{rel_path}")
+    return forms
+
+
+def repo_activity(
+    cfg: Config, repo: Path, since: datetime, *, streams: list[str] | None = None,
+    repo_prefix: str = "",
+) -> RepoActivity:
     """Commits and uncommitted work in *repo* after *since*, noise removed.
 
     `--branches`, not `--all`: linked worktrees' branches are ordinary
@@ -322,6 +364,11 @@ def repo_activity(cfg: Config, repo: Path, since: datetime) -> RepoActivity:
             files = [ln for ln in body.splitlines() if ln.strip()]
             if is_pointer_only_commit(files):
                 continue
+            if streams and files and all(
+                _in_stream(streams, p, repo_prefix) for p in files
+            ):
+                act.stream_files += len(files)
+                continue
             act.commits.append(Commit(ts, subject.strip()))
 
     res = _git(repo, "status", "--porcelain", "--untracked-files=all")
@@ -332,9 +379,15 @@ def repo_activity(cfg: Config, repo: Path, since: datetime) -> RepoActivity:
         p = _status_path(line)
         if p is None or is_excluded_path(cfg, p):
             continue
+        if (repo / p / ".git").exists():
+            continue  # a repo nested inside this one; it is probed on its own
         m = _mtime(repo / p)
-        if m is not None and m > since:
-            act.uncommitted.append(p)
+        if m is None or m <= since:
+            continue
+        if streams and _in_stream(streams, p, repo_prefix):
+            act.stream_files += 1
+            continue
+        act.uncommitted.append(p)
     return act
 
 
@@ -379,6 +432,18 @@ def resolve_repos(cfg: Config, conn, names: set[str]) -> list[Path]:
         except OSError:
             continue
     return list(roots)
+
+
+def repo_prefix(cfg: Config, repo: Path) -> str:
+    """Where *repo* sits inside its project's top-level directory, as a
+    posix prefix (empty for the top-level repo itself). A project can be an
+    umbrella repo with repos nested inside it; content-stream patterns are
+    written relative to the project directory and this lets them match."""
+    for s in cfg.source_roots:
+        if _is_under(repo, s.path):
+            parts = repo.relative_to(s.path).parts
+            return "/".join(parts[1:])
+    return ""
 
 
 def _is_under(path: Path, root: Path) -> bool:
@@ -464,7 +529,7 @@ def sessions_after(conn, names: set[str], since: datetime, *, repo_resolved: boo
                 end = last or first
                 newest = end if newest is None or end > newest else newest
             continue
-        if source_type == "repo-doc" and repo_resolved:
+        if source_type in IN_REPO_SOURCES and repo_resolved:
             continue
         d = parse_ts(doc_date)
         if d is not None and d.date() > since.date():

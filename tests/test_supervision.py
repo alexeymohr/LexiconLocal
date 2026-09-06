@@ -966,3 +966,84 @@ def test_mcp_search_stays_silent_when_the_probe_fails(monkeypatch):
     monkeypatch.setattr(M, "_stale_entries", boom)
     out = _mcp_search()("q", limit=1)
     assert "NOTE: curated notes" not in out and "confidence=" in out
+
+
+# ---------------------------------------------------------------------------
+# Content streams: a project's output is captured, but does not stale its notes
+# ---------------------------------------------------------------------------
+
+def _declare_stream(cfg, project: str, patterns: list[str]):
+    """Rewrite the fixture config with a content stream for *project* and
+    reload it. The index is untouched."""
+    from lexiconlocal.config import load_config
+    text = cfg.path.read_text(encoding="utf-8")
+    text += "staleness:\n  content_streams:\n    " + project + ":\n" + "".join(
+        f'      - "{p}"\n' for p in patterns)
+    cfg.path.write_text(text, encoding="utf-8")
+    return load_config(cfg.path)
+
+
+def test_content_stream_is_read_from_config(stale_tree):
+    cfg = _declare_stream(stale_tree, "Forge", ["out/editions/*.json"])
+    assert cfg.content_streams == {"forge": ["out/editions/*.json"]}
+
+
+def test_uncommitted_stream_files_are_reported_but_not_counted(stale_tree):
+    cfg = _declare_stream(stale_tree, "forge", ["out/editions/*.json"])
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _write(forge / "out" / "editions" / "2026-08-24.json", '{"headline": "edition twenty-four"}')
+    _write(forge / "out" / "editions" / "2026-08-26.json", '{"headline": "edition twenty-six"}')
+    assert _entries(cfg) == {}, "output arriving is not the notes going stale"
+    e = _entries(cfg, include_current=True)["forge"]
+    assert e.status == "current" and e.stream_files == 2 and e.uncommitted == 0
+    assert "2 content-stream file(s)" in e.summary()
+
+
+def test_a_commit_of_only_stream_files_is_not_counted_but_a_mixed_one_is(stale_tree):
+    cfg = _declare_stream(stale_tree, "forge", ["out/editions/*.json"])
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {"out/editions/2026-08-24.json": '{"headline": "e24"}'}, "Publish edition", LATER_TS)
+    assert _entries(cfg) == {}
+    _commit(forge, {"out/editions/2026-08-26.json": '{"headline": "e26"}', "src/gen.py": "x"},
+            "Fix the generator, publish", "2026-08-26T12:00:00Z")
+    e = _entries(cfg)["forge"]
+    assert e.status == "stale" and e.commits == 1 and e.newest_commit["subject"] == "Fix the generator, publish"
+
+
+def test_stream_patterns_match_inside_a_nested_repo(stale_tree):
+    """An umbrella repo with a site repo inside it: one pattern list, written
+    relative to the project directory, covers both."""
+    cfg = _declare_stream(stale_tree, "forge", ["site/data/editions/*.json"])
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    site = _init_repo(forge / "site", BASELINE_TS)
+    _write(forge / "site" / "docs" / "README.md", "# Site\n\nThe site.\n")
+    _git(site, "add", "-A"); _git(site, "commit", "-q", "-m", "docs", when=BASELINE_TS)
+    _reindex(cfg)   # a repo-doc inside the nested repo makes it resolve
+    _write(site / "data" / "editions" / "2026-08-24.json", '{"headline": "edition twenty-four"}')
+    e = _entries(cfg, include_current=True)["forge"]
+    assert str(site) in e.repos, e.repos
+    assert e.status == "current" and e.stream_files == 1
+
+
+def test_stream_predicate_is_all_or_nothing():
+    from lexiconlocal.staleness import is_content_stream as stream
+
+    assert stream(["out/*.json"], ["out/a.json", "out/b.json"])
+    assert not stream(["out/*.json"], ["out/a.json", "src/x.py"])
+    assert not stream([], ["out/a.json"]) and not stream(["out/*.json"], [])
+
+
+def test_data_docs_do_not_double_count_when_git_resolved(stale_tree):
+    """A data-doc's doc_date is a filename date; git already saw the file."""
+    from lexiconlocal.config import load_config
+    cfg = stale_tree
+    text = cfg.path.read_text(encoding="utf-8") + 'json_documents:\n  - "**/editions/*.json"\n'
+    cfg.path.write_text(text, encoding="utf-8")
+    cfg = load_config(cfg.path)
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {"out/editions/2026-08-24.json": '{"headline": "edition twenty-four", '
+                    '"summary": "a long enough summary line for the renderer"}'},
+            "Publish", LATER_TS)
+    _reindex(cfg)
+    e = _entries(cfg)["forge"]
+    assert e.commits == 1 and e.newer_docs == 0
