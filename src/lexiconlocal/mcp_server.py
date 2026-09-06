@@ -187,10 +187,11 @@ def lexicon_search(
         "current project (a renamed repo's old name resolves to its new one)."
     ))] = None,
     source_type: Annotated[
-        Literal["lexicon", "repo-doc", "transcript", "archive-doc",
+        Literal["lexicon", "repo-doc", "data-doc", "transcript", "archive-doc",
                 "codex-memory", "claude-memory", "claude-project"] | None,
         Field(description=(
             "lexicon = curated notes; repo-doc = docs in a live repo; "
+            "data-doc = declared JSON data files in a live repo, rendered as text; "
             "transcript = archived sessions (Claude Code, Codex, Claude/ChatGPT "
             "web); codex-memory / claude-memory = distilled memory stores; "
             "claude-project = Claude project briefs and their attached docs."

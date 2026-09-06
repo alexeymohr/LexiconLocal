@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import textwrap
 from pathlib import Path
@@ -1364,3 +1365,145 @@ def test_an_undated_document_is_excluded_by_either_bound_while_a_dated_one_is_re
         assert any("beta-2026-08-16.md" in r.path for r in unfiltered), _paths(unfiltered)
     finally:
         s.close()
+
+
+# ---------------------------------------------------------------------------
+# JSON documents: declared data files rendered and indexed as `data-doc`
+# ---------------------------------------------------------------------------
+
+EDITION = {
+    "date": "2026-08-30",
+    "prime_headline": "Sails trimmed, a lantern relit, and the harbour tide turns",
+    "summary": "The lighthouse crew fixed the lantern this week while the harbour master reopened the east quay.",
+    "hero_image": {"url": "https://example.invalid/lantern.jpg", "alt": "Lantern lens, official photo",
+                   "crop_x": 0.5, "natural_w": 2400},
+    "lead_stories": [
+        {"id": "cluster-01", "headline": "The east quay reopens after the storm repairs",
+         "dek": "Dredging finished two days early and the ferry timetable is back.",
+         "take": "Expect the freight rate to fall once the second berth clears.",
+         "sources": [{"id": "s1", "url": "https://example.invalid/a", "title": "Quay reopens ahead of schedule",
+                      "published": "2026-08-29T10:00:00Z", "lang": "en", "tier": 1}]},
+    ],
+    "community": [{"title": "A brick-built lantern by the harbour society", "type": "video",
+                   "url": "https://example.invalid/v"}],
+    "empty_section": [],
+    "meta": {"edition_id": "ED-12", "total_leads": 1, "secret": "sk-abcdefghijklmnopqrstuvwxyz012345"},
+}
+
+
+def _json_tree(lexicon_tree, *, declare: bool = True):
+    import json as _json
+    from tests.conftest import CONFIG_TEMPLATE, _write
+
+    root = lexicon_tree
+    repos = root.parent / "programming"
+    _write(repos / "Lighthouse" / "site" / "data" / "editions" / "2026-08-30.json",
+           _json.dumps(EDITION))
+    _write(repos / "Lighthouse" / "package-lock.json", _json.dumps({"name": "x", "lockfileVersion": 3}))
+    extra = 'json_documents:\n  - "**/data/editions/*.json"\n' if declare else ""
+    _write(root / "config.yaml", CONFIG_TEMPLATE.format(root=root, repos=repos) + extra)
+    cfg = load_config(root / "config.yaml")
+    Indexer(cfg, FakeEmbedder(), verbose=False).run(full=True, batch_size=8)
+    return cfg
+
+
+def _docs(cfg, where: str):
+    conn = sqlite3.connect(cfg.db_path)
+    try:
+        return conn.execute(f"SELECT path, source_type, project, doc_date, title, extra_json "
+                            f"FROM documents WHERE {where}").fetchall()
+    finally:
+        conn.close()
+
+
+def test_glob_to_regex_spans_directories_only_with_double_star():
+    from lexiconlocal.config import glob_match
+
+    assert glob_match("**/data/editions/*.json", "site/data/editions/2026-08-30.json")
+    assert glob_match("**/data/editions/*.json", "data/editions/x.json")
+    assert not glob_match("**/data/editions/*.json", "data/editions/sub/x.json")
+    assert not glob_match("data/*.json", "site/data/x.json")
+    assert glob_match("site/**", "site/a/b/c.json")
+    assert glob_match("?.json", "a.json") and not glob_match("?.json", "ab.json")
+
+
+def test_declared_json_is_indexed_as_a_data_doc_with_project_and_date(lexicon_tree):
+    cfg = _json_tree(lexicon_tree)
+    rows = _docs(cfg, "source_type='data-doc'")
+    assert len(rows) == 1, rows
+    path, st, project, doc_date, title, extra = rows[0]
+    assert path.endswith("2026-08-30.json") and project == "Lighthouse"
+    assert doc_date == "2026-08-30", "the date in the filename wins"
+    assert title == "Sails trimmed, a lantern relit, and the harbour tide turns"
+    assert json.loads(extra)["format"] == "json-document"
+    assert not _docs(cfg, "path LIKE '%package-lock.json'"), "an undeclared .json is not a document"
+
+
+def test_undeclared_json_is_never_walked(lexicon_tree):
+    cfg = _json_tree(lexicon_tree, declare=False)
+    assert not _docs(cfg, "source_type='data-doc'")
+    assert not _docs(cfg, "path LIKE '%.json'")
+
+
+def test_json_document_renders_content_and_drops_plumbing(lexicon_tree):
+    cfg = _json_tree(lexicon_tree)
+    conn = sqlite3.connect(cfg.db_path)
+    try:
+        text = "\n".join(r[0] for r in conn.execute(
+            "SELECT c.text FROM chunks c JOIN occurrences o ON o.chunk_hash=c.content_hash "
+            "JOIN documents d ON d.id=o.doc_id WHERE d.source_type='data-doc' ORDER BY o.ord"))
+    finally:
+        conn.close()
+    assert "## lead_stories" in text and "- The east quay reopens after the storm repairs" in text
+    assert "dek: Dredging finished two days early" in text
+    assert "take: Expect the freight rate to fall" in text
+    assert "Quay reopens ahead of schedule" in text, "nested source titles are content"
+    assert "A brick-built lantern by the harbour society" in text
+    assert "example.invalid" not in text, "URLs are plumbing"
+    assert "cluster-01" not in text and "crop_x" not in text and "ED-12" not in text
+    assert "## empty_section" not in text, "an empty section renders nothing"
+    assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in text, "redaction applies to data files too"
+
+
+def test_json_document_falls_back_to_a_top_level_date_and_the_stem(tmp_path):
+    from lexiconlocal.parsers.jsondoc import parse_json_document
+
+    p = tmp_path / "edition-twelve.json"
+    p.write_text(json.dumps({"published_at": "2026-07-04T09:00:00Z",
+                             "body": "Twelve paragraphs of harbour news follow here."}))
+    doc = parse_json_document(p, source_type="data-doc", project="P", root="r")
+    assert doc is not None and doc.doc_date == "2026-07-04" and doc.title == "edition-twelve"
+
+
+def test_json_document_with_nothing_to_say_is_skipped_and_bad_json_fails_loud(tmp_path):
+    from lexiconlocal.parsers.jsondoc import parse_json_document
+
+    p = tmp_path / "ids.json"
+    p.write_text(json.dumps({"id": "abc", "count": 3, "tags": ["a", "b"]}))
+    assert parse_json_document(p, source_type="data-doc", project=None, root=None) is None
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    with pytest.raises(ValueError):
+        parse_json_document(bad, source_type="data-doc", project=None, root=None)
+
+
+def test_invalid_declared_json_is_recorded_as_an_indexer_error(lexicon_tree):
+    from tests.conftest import _write
+    _write(lexicon_tree.parent / "programming" / "Lighthouse" / "site" / "data" / "editions" / "broken.json",
+           "{not json")
+    cfg = _json_tree(lexicon_tree)
+    conn = sqlite3.connect(cfg.db_path)
+    try:
+        errors = conn.execute("SELECT errors_json FROM ingest_runs ORDER BY id DESC LIMIT 1").fetchone()
+    finally:
+        conn.close()
+    assert errors and "broken.json" in (errors[0] or ""), errors
+
+
+def test_data_docs_are_searchable_and_filterable_by_source_type(lexicon_tree):
+    from lexiconlocal.search import Searcher
+
+    cfg = _json_tree(lexicon_tree)
+    s = Searcher(cfg, FakeEmbedder())
+    hits = s.search("east quay reopens after the storm", source_type="data-doc", limit=3)
+    assert hits and hits[0].source_type == "data-doc" and hits[0].project == "Lighthouse"

@@ -93,6 +93,18 @@ never_index:
 # leaves old transcripts recorded under the old name; list it here so a
 # filter on the new name still finds them.
 historical_aliases: {{}}
+
+# JSON files that are documents, not config -- a generated edition, an export
+# whose records are the project's output. Globs relative to a source root;
+# nothing else with a .json suffix is indexed.
+json_documents: []
+
+# A project's *content stream*: output files whose arrival does not make its
+# curated notes stale. Indexed and searchable; reported by the staleness
+# check, never counted against the notes. Keyed by notes-dir name, globs
+# relative to the project's top-level directory.
+staleness:
+  content_streams: {{}}
 """
 
 INDEX_TEMPLATE = """\

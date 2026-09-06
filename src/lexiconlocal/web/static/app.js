@@ -190,7 +190,7 @@ const qRow = (q) => `
 /* ---- search ----------------------------------------------------------- */
 
 const FILTERS = {
-  source_type: ['lexicon', 'repo-doc', 'transcript', 'archive-doc',
+  source_type: ['lexicon', 'repo-doc', 'data-doc', 'transcript', 'archive-doc',
                 'claude-memory', 'claude-project', 'codex-memory'],
 };
 let selected = -1;

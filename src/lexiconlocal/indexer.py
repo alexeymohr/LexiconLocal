@@ -23,13 +23,14 @@ from pathlib import Path
 
 from . import db as dbmod
 from .chunk import KIND_PROSE
-from .config import Config
+from .config import MARKDOWN_SUFFIXES, Config
 from .embed import EmbedError, Embedder
 from .parsers import chatgpt as chatgpt_parser
 from .parsers import claude_code as cc_parser
 from .parsers import claude_export as claude_parser
 from .parsers import codex as codex_parser
 from .parsers.base import ParsedDoc
+from .parsers.jsondoc import parse_json_document
 from .parsers.markdown import parse_markdown, parse_plain_text
 from .projects import project_for_path
 from .walk import iter_files
@@ -37,7 +38,7 @@ from .walk import iter_files
 #: Every source the indexer knows about. Sources that produce zero documents
 #: are reported as UNTESTED rather than quietly omitted.
 SOURCE_KEYS = (
-    "lexicon", "repo-doc", "claude-code", "codex", "codex-memory",
+    "lexicon", "repo-doc", "data-doc", "claude-code", "codex", "codex-memory",
     "chatgpt", "claude-export", "claude-memory", "claude-project",
 )
 
@@ -69,7 +70,10 @@ DEFAULT_EMBED_DIMS = 768
 #:     filenames rendered inline
 #: 7 - a ChatGPT content type the parser does not know is recorded in the
 #:     transcript as unhandled instead of silently producing nothing
-PIPELINE_VERSION = "7"
+#: 8 - JSON files declared in `json_documents` are rendered and indexed as
+#:     `data-doc` documents; nothing already stored changes, but the walk
+#:     now sees files it never looked at
+PIPELINE_VERSION = "8"
 
 
 @dataclass
@@ -243,7 +247,14 @@ class Indexer:
             if not root.path.exists():
                 st.errors.append(f"source root missing: {root.path}")
                 continue
-            for found in iter_files(self.cfg, root.path, root.label):
+            suffixes = MARKDOWN_SUFFIXES | ({".json"} if self.cfg.json_documents else set())
+            for found in iter_files(self.cfg, root.path, root.label, suffixes=suffixes):
+                is_json = found.path.suffix.lower() == ".json"
+                if is_json:
+                    rel = found.path.relative_to(root.path).as_posix()
+                    if not self.cfg.matches_json_document(rel):
+                        continue  # an undeclared .json is not a document
+                st = self._stat("data-doc" if is_json else key)
                 st.files_seen += 1
                 self.seen_paths.add(str(found.path))
                 try:
@@ -255,10 +266,16 @@ class Indexer:
                     st.files_unchanged += 1
                     continue
                 try:
-                    doc = parse_markdown(
-                        found.path, source_type="repo-doc",
-                        project=found.project, root=found.root_label,
-                    )
+                    if is_json:
+                        doc = parse_json_document(
+                            found.path, source_type="data-doc",
+                            project=found.project, root=found.root_label,
+                        )
+                    else:
+                        doc = parse_markdown(
+                            found.path, source_type="repo-doc",
+                            project=found.project, root=found.root_label,
+                        )
                 except Exception as e:  # noqa: BLE001
                     st.errors.append(f"{found.path}: {type(e).__name__}: {e}")
                     continue
@@ -266,7 +283,7 @@ class Indexer:
                     st.files_skipped += 1
                     continue
                 st.files_parsed += 1
-                self._store(conn, doc, key)
+                self._store(conn, doc, "data-doc" if is_json else key)
                 if st.files_parsed % 500 == 0:
                     self.log(f"    repo-doc: {st.files_parsed} parsed / {st.files_seen} seen")
                     conn.commit()

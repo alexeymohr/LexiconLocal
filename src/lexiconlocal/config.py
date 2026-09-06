@@ -7,6 +7,7 @@ that could not be reconstructed from that file plus the Lexicon tree.
 from __future__ import annotations
 
 import fnmatch
+import re
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,36 @@ MARKDOWN_SUFFIXES = {".md", ".markdown"}
 
 def _expand(p: str | os.PathLike[str]) -> Path:
     return Path(os.path.expandvars(str(p))).expanduser()
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """A path glob as a regex: ``**`` spans directories, ``*`` and ``?`` do
+    not. Anchored at both ends; a leading ``**/`` also matches no directory
+    at all, so ``**/data/*.json`` matches ``data/x.json``."""
+    out = []
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def glob_match(pattern: str, rel_path: str) -> bool:
+    return glob_to_regex(pattern).match(rel_path.replace("\\", "/")) is not None
 
 
 @dataclass
@@ -41,6 +72,15 @@ class Config:
     source_roots: list[SourceRoot]
     exclude_dirs: list[str] = field(default_factory=list)
     exclude_files: list[str] = field(default_factory=list)
+    #: Globs (relative to a source root) naming JSON files that are documents
+    #: rather than config: a generated edition, an export whose records are
+    #: the project's output. Nothing else with a .json suffix is indexed.
+    json_documents: list[str] = field(default_factory=list)
+    #: Notes-dir name (lowered) -> repo-relative globs of a project's *content
+    #: stream*: files that are its output rather than changes to it. They are
+    #: indexed and searchable, but their arrival does not make the curated
+    #: notes stale, and the staleness check reports them separately.
+    content_streams: dict[str, list[str]] = field(default_factory=dict)
     never_index: list[Path] = field(default_factory=list)
     #: Historical project names -> the current project they belong to, e.g. a
     #: repo that was renamed. Old transcripts recorded under the old name stay
@@ -78,6 +118,11 @@ class Config:
 
     def is_excluded_file(self, name: str) -> bool:
         return any(fnmatch.fnmatch(name, pat) for pat in self.exclude_files)
+
+    def matches_json_document(self, rel_path: str) -> bool:
+        """True if *rel_path* (relative to its source root) is a declared
+        JSON document."""
+        return any(glob_match(g, rel_path) for g in self.json_documents)
 
     def is_never_indexed(self, path: Path) -> bool:
         """True if *path* lies inside any ``never_index`` root (e.g. private/)."""
@@ -121,6 +166,12 @@ def load_config(path: Path | None = None) -> Config:
         source_roots=roots,
         exclude_dirs=list(raw.get("exclude_dirs") or []),
         exclude_files=list(raw.get("exclude_files") or []),
+        json_documents=[str(g) for g in (raw.get("json_documents") or [])],
+        content_streams={
+            str(k).strip().lower(): [str(g) for g in (v or [])]
+            for k, v in ((raw.get("staleness") or {}).get("content_streams") or {}).items()
+            if str(k).strip()
+        },
         never_index=[_expand(p) for p in (raw.get("never_index") or [])],
         historical_aliases={
             str(k).strip().lower(): str(v).strip()

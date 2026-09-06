@@ -296,6 +296,9 @@ def build_report(cfg: Config) -> Report:
         docs_w = s.get("docs_written", 0)
 
         if seen == 0 and parsed == 0:
+            if key == "data-doc" and not cfg.json_documents:
+                out.append(f"  {key:<14} not configured -- no `json_documents` globs in config.yaml")
+                continue
             why = PENDING_SOURCES.get(key)
             if why:
                 out.append(f"  {key:<14} UNTESTED   -- {why}")
