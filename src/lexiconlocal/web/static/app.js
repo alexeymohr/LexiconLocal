@@ -118,7 +118,7 @@ async function home() {
 
     <h2>Notes behind their material</h2>
     <p class="subtitle">Curated notes exist, but newer raw material has arrived since — an agent reading the notes first gets an authoritative, out-of-date answer.</p>
-    <div class="card rows">${(d.stale_notes || []).map(staleRow).join('') || empty('every distilled project is within the window')}</div>
+    <div class="card rows">${(d.stale_notes || []).map(staleRow).join('') || empty('every probed project\'s notes are current')}</div>
 
     <h2>Not yet distilled</h2>
     <p class="subtitle">Indexed and searchable, but with no curated notes — searchable, not yet learnable.</p>
@@ -147,11 +147,17 @@ const backlogRow = (e) => `
     <span class="who"><span class="pill unknown">not distilled</span></span>
   </div>`;
 
-const staleRow = (e) => `
+const staleRow = (e) => e.status === 'unknown' ? `
   <div class="row">
-    <span class="when">${esc(e.activity_date)}</span>
+    <span class="when">—</span>
     <span class="what"><a href="/project?name=${encodeURIComponent(e.project)}" data-nav>${esc(e.project)}</a>
-      <div class="sub">notes ${esc(e.notes_date)} · ${e.newer_docs.toLocaleString()} newer document(s)</div></span>
+      <div class="sub">${esc(e.reason || 'repo could not be probed')}</div></span>
+    <span class="who"><span class="pill unknown">unknown</span></span>
+  </div>` : `
+  <div class="row">
+    <span class="when">${esc(e.activity_date || '')}</span>
+    <span class="what"><a href="/project?name=${encodeURIComponent(e.project)}" data-nav>${esc(e.project)}</a>
+      <div class="sub">notes ${esc(e.notes_date)} · ${e.commits} commit(s), ${e.sessions} session(s)${e.uncommitted ? `, ${e.uncommitted} uncommitted` : ''}${e.newest_commit ? ` · ${esc(e.newest_commit.subject)}` : ''}</div></span>
     <span class="who"><span class="pill unknown">${e.gap_days}d behind</span></span>
   </div>`;
 

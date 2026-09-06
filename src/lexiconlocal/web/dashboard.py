@@ -308,19 +308,30 @@ def render_home_md(data: dict) -> str:
             out.append(f"| {e['project']} | {e['documents']:,} "
                        f"| {e['last_activity'] or '—'} |")
 
-    stale = data.get("stale_notes") or []
-    if stale:
+    stale = [e for e in (data.get("stale_notes") or []) if e.get("status") == "stale"]
+    unknown = [e for e in (data.get("stale_notes") or []) if e.get("status") == "unknown"]
+    if stale or unknown:
         out.append("\n## Notes behind their material\n")
-        out.append("Curated notes exist but newer raw material has arrived since they were "
-                   "written. An agent reading `overview.md` first gets an authoritative, "
-                   "out-of-date answer. `lexicon distill --stale --suggest` prints the update "
-                   "prompt.\n")
-        out.append("| Project | Notes | Activity | Behind | Newer docs |")
-        out.append("|---|---|---|---:|---:|")
+        out.append("Curated notes exist but the project has moved since they were written: "
+                   "commits, uncommitted work or sessions that started after the notes. An "
+                   "agent reading `overview.md` first gets an authoritative, out-of-date "
+                   "answer. `lexicon distill --stale --suggest` prints the update prompt.\n")
+    if stale:
+        out.append("| Project | Notes | Activity | Behind | Since the notes |")
+        out.append("|---|---|---|---:|---|")
         for e in stale:
+            since = f"{e['commits']} commit(s), {e['sessions']} session(s)"
+            if e.get("uncommitted"):
+                since += f", {e['uncommitted']} uncommitted"
+            if e.get("newest_commit"):
+                since += f" · newest: {e['newest_commit']['subject']}"
             out.append(f"| [{e['project']}](projects/{e['project']}/overview.md) "
-                       f"| {e['notes_date']} | {e['activity_date']} | {e['gap_days']}d "
-                       f"| {e['newer_docs']:,} |")
+                       f"| {e['notes_date']} | {e['activity_date'] or '—'} | {e['gap_days']}d "
+                       f"| {since} |")
+    if unknown:
+        out.append("\n**Unknown — repo could not be probed** (not fresh, not seen):\n")
+        for e in unknown:
+            out.append(f"- [{e['project']}](projects/{e['project']}/overview.md) — {e['reason']}")
 
     out.append("\n## Recent activity\n")
     for e in data["recent_log"]:

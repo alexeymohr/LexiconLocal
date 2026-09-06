@@ -38,13 +38,17 @@ mkdir -p "$LOG_DIR" "$ARCHIVE_DIR" "$STATE_DIR" 2>/dev/null
 PAYLOAD=""
 read -r -t 2 -d '' PAYLOAD 2>/dev/null || true
 
-TRANSCRIPT=$(printf '%s' "$PAYLOAD" | /usr/bin/python3 -c '
+FIELDS=$(printf '%s' "$PAYLOAD" | /usr/bin/python3 -c '
 import json, sys
 try:
-    print((json.load(sys.stdin) or {}).get("transcript_path") or "")
+    d = json.load(sys.stdin) or {}
+    print(d.get("transcript_path") or "")
+    print(d.get("cwd") or "")
 except Exception:
-    print("")
+    print(""); print("")
 ' 2>/dev/null)
+TRANSCRIPT=$(printf '%s\n' "$FIELDS" | sed -n 1p)
+SESSION_CWD=$(printf '%s\n' "$FIELDS" | sed -n 2p)
 
 SESSION_DIR=""
 if [ -n "$TRANSCRIPT" ] && [ -e "$TRANSCRIPT" ]; then
@@ -104,6 +108,17 @@ fi
     fi
   else
     echo "$(ts) hook: lexicon binary not found at $LEXICON_BIN" >> "$LOG"
+  fi
+
+  # The "instant" half of staleness detection. A session ending in a distilled
+  # project's repo is, by definition, material newer than its notes; ask about
+  # that one project (a query-time git read, nothing stored in the index) and
+  # record the answer. The CLI notifies only when a project *becomes* stale,
+  # at most once per project per day -- an alarm on every session end gets
+  # ignored. Skipped, not failed, when the payload carried no cwd.
+  if [ -n "$SESSION_CWD" ] && [ -x "$LEXICON_BIN" ]; then
+    line=$("$LEXICON_BIN" distill --stale --project "$SESSION_CWD" --record 2>&1 | tail -1)
+    echo "$(ts) hook: stale notes: ${line:-no output}" >> "$LOG"
   fi
 } </dev/null >/dev/null 2>&1 &
 disown 2>/dev/null

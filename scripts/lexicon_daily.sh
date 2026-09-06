@@ -238,7 +238,7 @@ else
   # Stale curated notes are an editorial gap, not an ingest failure: they never
   # change the verdict, but they get their own line so a week of them cannot
   # hide inside a healthy-looking log.
-  STALE_LINE=$(printf '%s' "$REPORT_OUT" | grep -E '^  STALE NOTES:' | sed 's/^ *//')
+  STALE_LINE=$(printf '%s' "$REPORT_OUT" | grep -E '^  (STALE NOTES|UNKNOWN):' | sed 's/^ *//' | paste -sd ';' -)
   if [ -n "$STALE_LINE" ]; then
     say "$STALE_LINE"
   else
