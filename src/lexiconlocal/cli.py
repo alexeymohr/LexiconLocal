@@ -294,6 +294,92 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_distill_stale(args: argparse.Namespace, cfg) -> int:
+    """Notes that exist but have fallen behind. The backlog cannot see these --
+    it lists only projects with no notes at all -- and they are the more
+    misleading case, because a stale note reads as authoritative.
+
+    `--project` takes a name or a path: the SessionEnd hook only knows the
+    ending session's working directory. `--record` writes the answer to
+    `index/state/` and raises a notification when a project *becomes* stale.
+    """
+    from datetime import date
+
+    from . import db as dbmod
+    from .agents import notify
+    from .distill import (
+        STATUS_STALE,
+        STATUS_UNKNOWN,
+        distill_prompt,
+        stale_candidates,
+        stale_notes,
+    )
+    from .staleness import project_for_path, record_state
+
+    project = args.project
+    if project and ("/" in project or Path(project).exists()):
+        conn = dbmod.connect(cfg.db_path, read_only=True)
+        try:
+            resolved = project_for_path(cfg, conn, Path(project).expanduser().resolve(),
+                                        stale_candidates(cfg))
+        finally:
+            conn.close()
+        if resolved is None:
+            print(f"no distilled project for {project}")
+            return 0
+        project = resolved
+
+    entries = stale_notes(cfg, limit=args.limit, project=project,
+                          include_current=bool(project))
+
+    if args.record:
+        today = date.today().isoformat()
+        transitions = record_state(cfg.index_dir / "state", [e.as_dict() for e in entries],
+                                   today=today, notify=notify)
+        for e in entries:
+            flag = " -- became stale, notified" if e.project in transitions else ""
+            print(f"{e.project}: {e.status} ({e.summary()}){flag}")
+        if not entries:
+            print(f"{project or 'sweep'}: nothing to record")
+        return 0
+
+    if args.json:
+        print(json.dumps([e.as_dict() for e in entries], indent=2))
+        return 0
+    stale = [e for e in entries if e.status == STATUS_STALE]
+    unknown = [e for e in entries if e.status == STATUS_UNKNOWN]
+    if not stale and not unknown:
+        if project:
+            print(f"{project}: current -- nothing has happened since its notes.")
+        else:
+            print("No stale notes -- every probed project's notes are current.")
+        return 0
+    if args.suggest:
+        target = project or (stale[0].project if stale else None)
+        if not target:
+            print("Nothing to suggest: no project is stale, only unknown.")
+            return 0
+        print(f"# Update pass for {target} (notes behind the project)\n")
+        print(distill_prompt(cfg, target))
+        return 0
+    if stale:
+        print(f"{len(stale)} project(s) whose curated notes trail their project")
+        print(f"{'project':<28} {'notes':>11} {'activity':>11} {'behind':>7}  since the notes")
+        print("-" * 72)
+        for e in stale:
+            print(f"{e.project[:28]:<28} {e.notes_date:>11} {e.activity_date or '-':>11} "
+                  f"{e.gap_days:>6}d  {e.summary()}")
+    if unknown:
+        print()
+        print(f"{len(unknown)} project(s) whose repo could not be probed (UNKNOWN, not fresh)")
+        for e in unknown:
+            print(f"{e.project[:28]:<28} {e.reason}")
+    print()
+    print("An update pass, not a backfill: read the existing notes first, then the "
+          "material newer than them. `lexicon distill --stale --suggest` prints the prompt.")
+    return 0
+
+
 def cmd_distill(args: argparse.Namespace) -> int:
     """Rank the projects that have raw material but no distilled notes.
 
@@ -310,31 +396,7 @@ def cmd_distill(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
 
     if args.stale:
-        # Notes that exist but have fallen behind. The backlog cannot see these
-        # -- it lists only projects with no notes at all -- and they are the
-        # more misleading case, because a stale note reads as authoritative.
-        stale = stale_notes(cfg, limit=args.limit)
-        if args.json:
-            print(json.dumps([e.as_dict() for e in stale], indent=2))
-            return 0
-        if not stale:
-            print("No stale notes — every distilled project's notes are within the window.")
-            return 0
-        if args.suggest:
-            target = args.project or stale[0].project
-            print(f"# Update pass for {target} (notes behind its raw material)\n")
-            print(distill_prompt(cfg, target))
-            return 0
-        print(f"{len(stale)} project(s) whose curated notes trail their raw material")
-        print(f"{'project':<28} {'notes':>11} {'activity':>11} {'behind':>7} {'newer docs':>11}")
-        print("-" * 72)
-        for e in stale:
-            print(f"{e.project[:28]:<28} {e.notes_date:>11} {e.activity_date:>11} "
-                  f"{e.gap_days:>6}d {e.newer_docs:>11,}")
-        print()
-        print("An update pass, not a backfill: read the existing notes first, then the "
-              "material newer than them. `lexicon distill --stale --suggest` prints the prompt.")
-        return 0
+        return _cmd_distill_stale(args, cfg)
 
     backlog = distillation_backlog(cfg, limit=args.limit)
 
@@ -436,7 +498,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     _add_common(p_distill)
     p_distill.add_argument("--limit", type=int, default=None)
-    p_distill.add_argument("--project", help="target a specific project with --suggest")
+    p_distill.add_argument("--project", help=(
+        "target one project: a name, or with --stale also a path inside its repo"))
+    p_distill.add_argument("--record", action="store_true", help=(
+        "with --stale: write the answer to index/state/ and notify when a project "
+        "becomes stale (what the SessionEnd hook runs)"))
     p_distill.add_argument("--suggest", action="store_true",
                            help="print the DESIGN §7 distillation prompt, pre-filled")
     p_distill.add_argument("--json", action="store_true")

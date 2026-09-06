@@ -595,67 +595,374 @@ def test_init_index_template_parses_as_empty(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# Stale notes: curated notes that have fallen behind their own raw material
+# Stale notes: curated notes that have fallen behind their own project
+#
+# Every fixture here is a real, tiny git repository built in tmp_path -- git
+# is shelled out to, never mocked -- because the defect this guards was
+# invisible to anything that only looked at the index.
 # ---------------------------------------------------------------------------
 
-def _shift_repo_docs(cfg, project: str, to_date: str) -> None:
-    """Make every non-lexicon document of *project* look freshly written."""
-    import sqlite3
-    conn = sqlite3.connect(cfg.db_path)
-    conn.execute(
-        "UPDATE documents SET doc_date=? WHERE LOWER(project)=LOWER(?) AND source_type<>'lexicon'",
-        (to_date, project),
-    )
-    conn.execute(
-        "UPDATE documents SET doc_date='2026-01-01' WHERE LOWER(project)=LOWER(?) AND source_type='lexicon'",
-        (project,),
-    )
-    conn.commit(); conn.close()
+import subprocess
+
+from tests.conftest import _write, _write_jsonl
+
+NOTES_TS = "2026-08-15T12:00:00Z"      # when the curated notes were committed
+BASELINE_TS = "2026-08-10T12:00:00Z"   # the repo as the notes described it
+LATER_TS = "2026-08-20T12:00:00Z"      # project work after the notes
 
 
-def test_stale_notes_flags_a_project_whose_material_outran_its_notes(indexed_tree):
-    """The case the backlog cannot see: notes exist, and describe last month."""
-    from lexiconlocal.distill import stale_notes
+def _git(repo: Path, *args: str, when: str | None = None) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    if when:
+        env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = when
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env,
+    ).stdout
 
+
+def _init_repo(path: Path, when: str) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", "-b", "main")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-q", "--allow-empty", "-m", "baseline", when=when)
+    return path
+
+
+def _commit(repo: Path, files: dict[str, str], message: str, when: str) -> None:
+    for rel, text in files.items():
+        _write(repo / rel, text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message, when=when)
+
+
+def _touch(path: Path, when: str) -> None:
+    from datetime import datetime
+    t = datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp()
+    os.utime(path, (t, t))
+
+
+def _archive_session(root: Path, project_dir: Path, sid: str, first_ts: str) -> None:
+    """A minimal Claude Code transcript for *project_dir* starting at *first_ts*."""
+    d = root / "archive" / "claude-code" / ("-" + str(project_dir).strip("/").replace("/", "-"))
+    _write_jsonl(d / f"{sid}.jsonl", [
+        {"type": "user", "sessionId": sid, "cwd": str(project_dir), "timestamp": first_ts,
+         "message": {"role": "user", "content": "Where does the slot id get masked?"}},
+        {"type": "assistant", "sessionId": sid, "timestamp": first_ts,
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "In bounce.py."}]}},
+    ])
+
+
+def _reindex(cfg) -> None:
+    from lexiconlocal.indexer import Indexer
+    from tests.test_pipeline import FakeEmbedder
+    Indexer(cfg, FakeEmbedder(), verbose=False).run(full=False, batch_size=8)
+
+
+@pytest.fixture
+def stale_tree(indexed_tree):
+    """`indexed_tree` with every repo a git repository and the notes committed.
+
+    Forge and Lighthouse each get a baseline commit dated before the notes;
+    the data repo's notes are committed at NOTES_TS. Every archived session in
+    the base fixture started before that, so the starting state is *current*.
+    """
     cfg = indexed_tree
-    _shift_repo_docs(cfg, "Forge", "2026-02-15")     # 45 days after the notes
-    flagged = {e.project: e for e in stale_notes(cfg)}
-    assert "forge" in flagged, flagged
-    e = flagged["forge"]
-    assert e.notes_date == "2026-01-01" and e.activity_date == "2026-02-15"
-    assert e.gap_days == 45
-    assert e.newer_docs >= 1, "must count the material that arrived after the notes"
+    repos = cfg.lexicon_root.parent / "programming"
+    _init_repo(repos / "Forge", BASELINE_TS)
+    _init_repo(repos / "Lighthouse", BASELINE_TS)
+    _init_repo(cfg.lexicon_root, NOTES_TS)
+    return cfg
 
 
-def test_stale_notes_respects_the_threshold(indexed_tree):
-    from lexiconlocal.distill import STALE_NOTES_DAYS, stale_notes
-
-    cfg = indexed_tree
-    _shift_repo_docs(cfg, "Forge", "2026-01-04")     # 3 days: inside the window
-    assert STALE_NOTES_DAYS > 3
-    assert "forge" not in {e.project for e in stale_notes(cfg)}
-    assert "forge" in {e.project for e in stale_notes(cfg, threshold_days=1)}
-
-
-def test_stale_notes_ignores_projects_with_nothing_to_compare(indexed_tree):
-    """No notes, or no raw material, is the backlog's business, not this check's."""
+def _entries(cfg, **kw):
     from lexiconlocal.distill import stale_notes
-
-    for e in stale_notes(indexed_tree):
-        assert e.notes_date and e.activity_date
-        assert e.activity_date > e.notes_date
+    return {e.project: e for e in stale_notes(cfg, **kw)}
 
 
-def test_stale_notes_never_alters_the_report_verdict(indexed_tree):
-    """Editorial lag is reported loudly but is not an ingest failure."""
-    from lexiconlocal.distill import stale_notes
+def test_stale_notes_starts_current_on_the_fixture(stale_tree):
+    """Precondition for everything below: nothing has happened since the notes."""
+    e = _entries(stale_tree, include_current=True)["forge"]
+    assert e.status == "current" and e.notes_signal == "commit"
+    assert e.notes_date == "2026-08-15"
+    assert _entries(stale_tree) == {}
+
+
+# 1. Blind spot 1: a commit that touched no Markdown never enters the index.
+def test_stale_notes_sees_a_commit_that_produced_no_indexed_document(stale_tree):
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {"src/main.py": "VERSION = '2.0'\n"}, "Release 2.0", LATER_TS)
+    _reindex(cfg)
+    e = _entries(cfg)["forge"]
+    assert e.status == "stale"
+    assert e.commits == 1 and e.sessions == 0 and e.newer_docs == 0
+    assert e.newest_commit == {"date": "2026-08-20", "subject": "Release 2.0"}
+    assert e.activity_date == "2026-08-20" and e.gap_days == 5
+
+
+# 2. Blind spot 2: touching a note file must not reset its own freshness.
+def test_stale_notes_ignores_a_note_file_touched_without_a_change(stale_tree):
+    cfg = stale_tree
+    _touch(cfg.lexicon_root / "projects" / "forge" / "overview.md", "2026-09-01T00:00:00Z")
+    _reindex(cfg)
+    assert _entries(cfg) == {}
+    assert _entries(cfg, include_current=True)["forge"].notes_signal == "commit"
+
+
+# 3. Measured false positive: "add the Lexicon pointer" commits are not project work.
+@pytest.mark.parametrize("files", [
+    {"CLAUDE.md"}, {"AGENTS.md"}, {"CLAUDE.md", "AGENTS.md"},
+    {".claude/settings.json"}, {"src/CLAUDE.md"},
+])
+def test_stale_notes_ignores_pointer_only_commits(stale_tree, files):
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {f: "# pointer\n" for f in files}, "Add the Lexicon pointer", LATER_TS)
+    assert _entries(cfg) == {}, files
+
+
+def test_stale_notes_counts_a_commit_that_is_only_partly_a_pointer(stale_tree):
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {"CLAUDE.md": "# p\n", "src/x.py": "x = 1\n"}, "Pointer plus work", LATER_TS)
+    assert _entries(cfg)["forge"].commits == 1
+
+
+def test_pointer_only_predicate():
+    from lexiconlocal.staleness import is_pointer_only_commit as pointer
+
+    assert pointer(["CLAUDE.md"]) and pointer(["AGENTS.md"]) and pointer(["CLAUDE.md", "AGENTS.md"])
+    assert pointer([".claude/settings.json", ".claude/agents/x.md"])
+    assert pointer(["sub/dir/CLAUDE.md"])
+    assert pointer([]), "a merge commit lists no files; its parents are counted on their own"
+    assert not pointer(["CLAUDE.md", "README.md"])
+    assert not pointer(["src/claude.md"]), "the basename match is exact"
+    assert not pointer(["docs/CLAUDE.md.bak"])
+
+
+# 4. Measured false positive: uncommitted build artefacts are not work.
+def test_stale_notes_ignores_uncommitted_paths_the_index_would_exclude(stale_tree):
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _write(forge / "node_modules" / "pkg" / "index.js", "x")   # exclude_dirs
+    _write(forge / ".DS_Store", "x")                            # exclude_files
+    _write(forge / "CLAUDE.md", "# pointer, uncommitted\n")    # pointer file
+    assert _entries(cfg) == {}
+
+
+# 5. Blind spot 3: a session counts only if it *started* after the notes.
+def test_stale_notes_counts_only_sessions_that_started_after_the_notes(stale_tree):
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+
+    _archive_session(cfg.lexicon_root, forge, "distiller", "2026-08-15T11:00:00Z")
+    _reindex(cfg)
+    assert _entries(cfg) == {}, "the session that wrote the notes was already running"
+
+    _archive_session(cfg.lexicon_root, forge, "later", "2026-08-16T09:00:00Z")
+    _reindex(cfg)
+    e = _entries(cfg)["forge"]
+    assert e.status == "stale" and e.sessions == 1 and e.commits == 0
+
+
+def test_stale_notes_needs_no_threshold_to_be_quiet_and_none_to_be_loud(stale_tree):
+    """The week-long threshold is gone; the parameter survives for widening."""
+    from lexiconlocal.distill import STALE_NOTES_DAYS
+
+    assert STALE_NOTES_DAYS == 0
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {"src/main.py": "x"}, "Two days later", "2026-08-17T12:00:00Z")
+    assert _entries(cfg)["forge"].gap_days == 2
+    assert _entries(cfg, threshold_days=3) == {}
+
+
+# 6. Work parked on an unmerged branch in a linked worktree still counts.
+def test_stale_notes_sees_work_on_a_linked_worktree_branch(stale_tree):
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    wt = forge / ".claude" / "worktrees" / "feature"
+    _git(forge, "worktree", "add", "-q", "-b", "feature", str(wt))
+    _commit(wt, {"src/parked.py": "parked = True\n"}, "Parked work", LATER_TS)
+    e = _entries(cfg)["forge"]
+    assert e.commits == 1 and e.newest_commit["subject"] == "Parked work"
+    assert e.uncommitted == 0, "the worktree checkout itself is not uncommitted work"
+
+
+def test_stale_notes_does_not_count_a_stash(stale_tree):
+    """`--branches`, not `--all`: a stash is three synthetic commits, not work."""
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    (forge / "README.md").write_text("changed\n")
+    _git(forge, "add", "-A")
+    _git(forge, "stash", "push", "-q", "-m", "wip", when="2026-09-01T00:00:00Z")
+    assert _git(forge, "log", "--all", "--oneline", f"--since={NOTES_TS}").strip(), \
+        "precondition: --all would have seen the stash"
+    assert _entries(cfg) == {}
+
+
+# 7. Fail loud: a repo that cannot be probed is UNKNOWN, never fresh.
+def test_stale_notes_reports_unknown_when_the_repo_is_gone(stale_tree):
+    import shutil
+    cfg = stale_tree
+    shutil.rmtree(cfg.lexicon_root.parent / "programming" / "Forge")
+    e = _entries(cfg)["forge"]
+    assert e.status == "unknown" and "no repo" in (e.reason or "")
+
+
+def test_stale_notes_reports_unknown_when_the_repo_is_not_git(stale_tree):
+    import shutil
+    cfg = stale_tree
+    shutil.rmtree(cfg.lexicon_root.parent / "programming" / "Forge" / ".git")
+    e = _entries(cfg)["forge"]
+    assert e.status == "unknown" and "not a git repository" in (e.reason or "")
+
+
+def test_stale_notes_reports_unknown_for_notes_with_no_repo_at_all(stale_tree):
+    cfg = stale_tree
+    _write(cfg.lexicon_root / "projects" / "ghost" / "overview.md", "# Ghost\n")
+    _git(cfg.lexicon_root, "add", "-A")
+    _git(cfg.lexicon_root, "commit", "-q", "-m", "ghost notes", when=NOTES_TS)
+    e = _entries(cfg)["ghost"]
+    assert e.status == "unknown"
+
+
+# 8. Uncommitted work newer than the notes, with no commits at all.
+def test_stale_notes_sees_uncommitted_work_in_a_repo_with_no_commits(stale_tree):
+    import shutil
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    shutil.rmtree(forge / ".git")
+    _git(forge, "init", "-q", "-b", "main")            # unborn branch: zero commits
+    _write(forge / "src" / "new.py", "new = True\n")
+    e = _entries(cfg)["forge"]
+    assert e.status == "stale" and e.commits == 0 and e.uncommitted >= 1
+
+
+def test_stale_notes_ignores_uncommitted_paths_older_than_the_notes(stale_tree):
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    p = _write(forge / "src" / "old.py", "old = True\n")
+    _touch(p, BASELINE_TS)
+    assert _entries(cfg) == {}
+
+
+# 9. The nightly verdict is never changed by editorial lag.
+def test_stale_notes_never_alters_the_report_verdict(stale_tree):
     from lexiconlocal.report import build_report
 
-    cfg = indexed_tree
-    _shift_repo_docs(cfg, "Forge", "2026-03-01")
-    assert stale_notes(cfg), "precondition: something must be stale"
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {"src/main.py": "x"}, "Release 2.0", LATER_TS)
     rep = build_report(cfg)
-    text = "\\n".join(rep.lines)
+    text = "\n".join(rep.lines)
     assert "STALE NOTES: 1 project(s)" in text
-    assert "forge" in text
+    assert "forge" in text and "Release 2.0" in text
     assert rep.exit_code == 0, "stale notes must not fail the nightly job"
+
+
+def test_report_lists_unknown_projects_separately(stale_tree):
+    import shutil
+    from lexiconlocal.report import build_report
+
+    cfg = stale_tree
+    shutil.rmtree(cfg.lexicon_root.parent / "programming" / "Forge")
+    text = "\n".join(build_report(cfg).lines)
+    assert "UNKNOWN: 1 project(s) whose repo could not be probed" in text
+    assert "forge" in text and "no repo found" in text
+    assert "STALE NOTES:" not in text
+
+
+# The window between a pass writing its notes and the sync committing them.
+def test_stale_notes_dates_uncommitted_notes_by_their_mtime(stale_tree):
+    """A freshly distilled, not-yet-committed project must not be flagged by
+    the commit its own notes just described."""
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {"src/main.py": "x"}, "Release 2.0", LATER_TS)
+    assert _entries(cfg)["forge"].status == "stale"
+
+    (cfg.lexicon_root / "projects" / "forge" / "overview.md").write_text("# Forge\n\nNow 2.0.\n")
+    e = _entries(cfg, include_current=True)["forge"]
+    assert e.status == "current" and e.notes_signal == "uncommitted"
+
+
+def test_stale_notes_falls_back_to_mtime_when_the_data_repo_is_not_git(indexed_tree):
+    cfg = indexed_tree
+    _init_repo(cfg.lexicon_root.parent / "programming" / "Forge", BASELINE_TS)
+    e = _entries(cfg, include_current=True)["forge"]
+    assert e.notes_signal == "mtime"
+
+
+def test_stale_notes_can_be_asked_about_one_project(stale_tree):
+    from lexiconlocal.distill import stale_notes
+    cfg = stale_tree
+    assert [e.project for e in stale_notes(cfg, project="Forge", include_current=True)] == ["forge"]
+    assert stale_notes(cfg, project="nonesuch", include_current=True) == []
+
+
+def test_project_for_path_resolves_a_subdirectory_of_the_repo(stale_tree):
+    from lexiconlocal import db as dbmod
+    from lexiconlocal.distill import stale_candidates
+    from lexiconlocal.staleness import project_for_path
+
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    conn = dbmod.connect(cfg.db_path, read_only=True)
+    try:
+        assert project_for_path(cfg, conn, forge / "docs", stale_candidates(cfg)) == "forge"
+        assert project_for_path(cfg, conn, cfg.lexicon_root.parent, stale_candidates(cfg)) is None
+    finally:
+        conn.close()
+
+
+def test_record_state_notifies_once_per_project_per_day_on_transition(tmp_path: Path):
+    from lexiconlocal.staleness import STATE_FILE, record_state
+
+    sent: list[str] = []
+    stale = {"project": "forge", "status": "stale", "commits": 2, "sessions": 1}
+    current = {"project": "forge", "status": "current", "commits": 0, "sessions": 0}
+    notify = lambda t, m: sent.append(m)  # noqa: E731
+
+    assert record_state(tmp_path, [stale], today="2026-09-06", notify=notify) == ["forge"]
+    assert record_state(tmp_path, [stale], today="2026-09-06", notify=notify) == []
+    assert len(sent) == 1 and "forge" in sent[0]
+    assert record_state(tmp_path, [current], today="2026-09-07", notify=notify) == []
+    assert record_state(tmp_path, [stale], today="2026-09-07", notify=notify) == ["forge"]
+    assert len(sent) == 2
+    assert json.loads((tmp_path / STATE_FILE).read_text())["projects"]["forge"]["status"] == "stale"
+
+
+def test_mcp_search_flags_a_stale_project_once_per_response(monkeypatch):
+    from lexiconlocal import mcp_server as M
+    from lexiconlocal.distill import StaleEntry
+
+    results = [_FakeResult(0.9, ["fts"]) for _ in range(3)]
+    for r in results:
+        r.source_type = "lexicon"
+    monkeypatch.setattr(M, "_get_searcher", lambda: (_FakeSearcher(results), None))
+    entry = StaleEntry("P", "stale", "2026-08-15", "2026-08-20", 5, 0, notes_signal="commit",
+                       commits=3, sessions=1, newest_commit={"date": "2026-08-20", "subject": "Release 2.0"})
+    monkeypatch.setattr(M, "_stale_entries", lambda names: {"P": entry})
+    out = _mcp_search()("q", limit=3)
+    assert out.count("NOTE: curated notes for P") == 1
+    assert "3 commit(s)" in out and "Release 2.0" in out
+
+
+def test_mcp_search_stays_silent_when_the_probe_fails(monkeypatch):
+    from lexiconlocal import mcp_server as M
+
+    results = [_FakeResult(0.9, ["fts"])]
+    results[0].source_type = "lexicon"
+    monkeypatch.setattr(M, "_get_searcher", lambda: (_FakeSearcher(results), None))
+
+    def boom(names):
+        raise RuntimeError("git exploded")
+    monkeypatch.setattr(M, "_stale_entries", boom)
+    out = _mcp_search()("q", limit=1)
+    assert "NOTE: curated notes" not in out and "confidence=" in out

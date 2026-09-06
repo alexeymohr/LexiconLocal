@@ -18,7 +18,8 @@ where the knowledge is worth the pass.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 
 from pathlib import Path
 
@@ -234,89 +235,187 @@ def distillation_backlog(cfg: Config, limit: int | None = None) -> list[BacklogE
     return out[:limit] if limit else out
 
 
-#: Days a project's curated notes may trail its newest raw material before the
-#: notes are reported as stale. Measured once: an actively shipping product
-#: went ten days between a release and the note recording it, and every session
-#: in between read a confidently written, wrong version number -- worse than no
-#: note, because a note reads as authoritative. A starting point, not a truth.
-STALE_NOTES_DAYS = 7
+#: Days a project's notes may trail activity in its repo before they are
+#: reported stale. Zero: a project is stale when something has happened since
+#: its notes, full stop. The week this used to be was never a judgement about
+#: tolerable drift -- it existed to hide the distillation session's own
+#: transcript, which is archived under the project the day the notes are
+#: written, and it hid a week of real drift with it. That false positive is
+#: now handled precisely (`staleness.sessions_after`), so the cover is gone.
+#: Kept as a parameter so a caller can widen it.
+STALE_NOTES_DAYS = 0
+
+#: Status values of a `StaleEntry`. UNKNOWN is a first-class answer: a check
+#: that could not see the repo must never read as "nothing happened".
+STATUS_CURRENT = "current"
+STATUS_STALE = "stale"
+STATUS_UNKNOWN = "unknown"
 
 
 @dataclass
 class StaleEntry:
     project: str
-    notes_date: str
-    activity_date: str
+    status: str
+    notes_date: str | None
+    activity_date: str | None
     gap_days: int
     newer_docs: int
+    notes_ts: str | None = None
+    notes_signal: str | None = None
+    commits: int = 0
+    sessions: int = 0
+    uncommitted: int = 0
+    newest_commit: dict | None = None
+    repos: list[str] = field(default_factory=list)
+    reason: str | None = None
 
     def as_dict(self) -> dict:
         return {
             "project": self.project,
+            "status": self.status,
             "notes_date": self.notes_date,
             "activity_date": self.activity_date,
             "gap_days": self.gap_days,
             "newer_docs": self.newer_docs,
+            "notes_ts": self.notes_ts,
+            "notes_signal": self.notes_signal,
+            "commits": self.commits,
+            "sessions": self.sessions,
+            "uncommitted": self.uncommitted,
+            "newest_commit": self.newest_commit,
+            "repos": list(self.repos),
+            "reason": self.reason,
         }
+
+    def summary(self) -> str:
+        """One line, in the register of the report: what is behind the notes."""
+        if self.status == STATUS_UNKNOWN:
+            return f"UNKNOWN -- {self.reason or 'repo unresolved'}"
+        parts = [f"{self.commits} commit(s)", f"{self.sessions} session(s)"]
+        if self.uncommitted:
+            parts.append(f"{self.uncommitted} uncommitted file(s)")
+        if self.newer_docs:
+            parts.append(f"{self.newer_docs} newer doc(s)")
+        text = ", ".join(parts) + f" since the notes ({self.notes_date}, {self.notes_signal})"
+        if self.newest_commit:
+            text += f"; newest {self.newest_commit['date']} \"{self.newest_commit['subject']}\""
+        return text
+
+
+def stale_candidates(cfg: Config) -> dict[str, set[str]]:
+    """Notes-dir name -> the index names (itself plus declared old names)."""
+    renames = _renames(cfg)
+    out: dict[str, set[str]] = {}
+    for pdir in project_note_dirs(cfg.lexicon_root):
+        name = pdir.name.lower()
+        out[pdir.name] = {name} | renames.get(name, set())
+    return out
 
 
 def stale_notes(
-    cfg: Config, threshold_days: int | None = None, limit: int | None = None
+    cfg: Config,
+    threshold_days: int | None = None,
+    limit: int | None = None,
+    *,
+    project: str | None = None,
+    include_current: bool = False,
 ) -> list[StaleEntry]:
-    """Projects whose curated notes have fallen behind their own raw material.
+    """Projects whose curated notes have fallen behind their own project.
 
     `distillation_backlog` sees only projects with *no* notes. A project whose
     notes exist but describe last month is invisible to it, and is the more
     dangerous case: an agent following the convention reads `overview.md`
-    first and gets a clean, authoritative, stale answer while the transcripts
-    beside it hold the current one.
+    first and gets a clean, authoritative, stale answer while the repo and
+    the transcripts beside it hold the current one.
 
-    Entirely index-derived -- newest lexicon-tier date against newest
-    non-lexicon date per project, aliases folded in the same way the backlog
-    folds them -- so it is rebuildable from the files like everything else.
+    The notes' own date is the data repo's last commit touching them (or the
+    mtime of anything not yet committed), and what has happened since is read
+    from the project's repo at query time: commits on any local branch,
+    uncommitted paths, and sessions that started after the notes. None of it
+    is stored -- see `staleness` for why. The three states:
+
+    - ``stale``   -- something happened since the notes; the entry says what.
+    - ``current`` -- nothing did. Returned only with *include_current*.
+    - ``unknown`` -- the repo could not be found or probed. Always returned:
+      a check that cannot see must never read as "nothing happened".
+
+    *project* restricts the sweep to one notes directory, by its name.
     """
-    from datetime import date
+    from datetime import timezone as _tz
+
+    from . import staleness as S
 
     threshold = STALE_NOTES_DAYS if threshold_days is None else threshold_days
+    candidates = stale_candidates(cfg)
+    if project is not None:
+        wanted = {k for k in candidates if k.lower() == project.lower()}
+        candidates = {k: candidates[k] for k in wanted}
+
     conn = dbmod.connect(cfg.db_path, read_only=True)
+    out: list[StaleEntry] = []
     try:
-        rows = conn.execute(
-            """
-            SELECT project, source_type, doc_date FROM documents
-            WHERE project IS NOT NULL AND project <> ''
-              AND doc_date IS NOT NULL AND doc_date <> ''
-            """
-        ).fetchall()
+        for pdir_name, names in candidates.items():
+            pdir = cfg.lexicon_root / "projects" / pdir_name
+            stamp = S.notes_stamp(cfg.lexicon_root, pdir)
+            if stamp is None:
+                continue  # an empty notes directory has nothing to be behind
+            since = stamp.ts
+            notes_date = since.date().isoformat()
+
+            repos = S.resolve_repos(cfg, conn, names)
+            activities = [S.repo_activity(cfg, r, since) for r in repos]
+            probed = [a for a in activities if a.error is None]
+            failed = [a for a in activities if a.error is not None]
+
+            if not probed:
+                reason = ("no repo found for this project" if not repos else
+                          "; ".join(f"{a.repo.name}: {a.error}" for a in failed))
+                out.append(StaleEntry(
+                    pdir_name, STATUS_UNKNOWN, notes_date, None, 0, 0,
+                    notes_ts=S._iso(since), notes_signal=stamp.signal,
+                    repos=[str(r) for r in repos], reason=reason,
+                ))
+                continue
+
+            sig = S.sessions_after(conn, names, since, repo_resolved=True)
+            commits = sum(len(a.commits) for a in probed)
+            uncommitted = sum(len(a.uncommitted) for a in probed)
+            newest_commits = [a.newest_commit for a in probed if a.newest_commit]
+            newest_commit = max(newest_commits, key=lambda c: c.ts) if newest_commits else None
+
+            latest: datetime | None = newest_commit.ts if newest_commit else None
+            for a in probed:
+                for p in a.uncommitted:
+                    m = S._mtime(a.repo / p)
+                    if m is not None and (latest is None or m > latest):
+                        latest = m
+            if sig.newest is not None and (latest is None or sig.newest > latest):
+                latest = sig.newest
+
+            happened = commits + uncommitted + sig.started_after + sig.newer_docs
+            gap = max(0, (latest - since).days) if latest is not None else 0
+            reason = None
+            if failed:
+                reason = "partly probed: " + "; ".join(
+                    f"{a.repo.name}: {a.error}" for a in failed)
+            status = STATUS_STALE if happened and gap >= threshold else STATUS_CURRENT
+            if status == STATUS_CURRENT and not include_current:
+                continue
+            out.append(StaleEntry(
+                pdir_name, status, notes_date,
+                latest.date().isoformat() if latest else None, gap, sig.newer_docs,
+                notes_ts=S._iso(since), notes_signal=stamp.signal,
+                commits=commits, sessions=sig.started_after, uncommitted=uncommitted,
+                newest_commit=(
+                    {"date": newest_commit.ts.astimezone(_tz.utc).date().isoformat(),
+                     "subject": newest_commit.subject} if newest_commit else None),
+                repos=[str(a.repo) for a in probed], reason=reason,
+            ))
     finally:
         conn.close()
 
-    by_name: dict[str, list[tuple[bool, str]]] = {}
-    for r in rows:
-        by_name.setdefault(r["project"].lower(), []).append(
-            (r["source_type"] == "lexicon", r["doc_date"][:10])
-        )
-
-    renames = _renames(cfg)
-    out: list[StaleEntry] = []
-    for pdir in project_note_dirs(cfg.lexicon_root):
-        name = pdir.name.lower()
-        names = {name} | renames.get(name, set())
-        dated = [d for n in names for d in by_name.get(n, [])]
-        note_dates = [d for curated, d in dated if curated]
-        raw_dates = [d for curated, d in dated if not curated]
-        if not note_dates or not raw_dates:
-            continue  # nothing indexed on one side; nothing to compare
-        notes_date, activity_date = max(note_dates), max(raw_dates)
-        if activity_date <= notes_date:
-            continue
-        try:
-            gap = (date.fromisoformat(activity_date) - date.fromisoformat(notes_date)).days
-        except ValueError:
-            continue
-        newer = sum(1 for curated, d in dated if not curated and d > notes_date)
-        if gap >= threshold and newer > 0:
-            out.append(StaleEntry(pdir.name, notes_date, activity_date, gap, newer))
-    out.sort(key=lambda e: (-e.gap_days, -e.newer_docs, e.project))
+    order = {STATUS_STALE: 0, STATUS_UNKNOWN: 1, STATUS_CURRENT: 2}
+    out.sort(key=lambda e: (order[e.status], -e.gap_days, -(e.commits + e.sessions), e.project))
     return out[:limit] if limit else out
 
 

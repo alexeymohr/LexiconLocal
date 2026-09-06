@@ -88,8 +88,69 @@ def _get_searcher() -> tuple[Searcher | None, str | None]:
         searcher = Searcher(cfg, emb)
     except Exception as e:  # noqa: BLE001
         return None, str(e)
-    _state.update(searcher=searcher, embedder=emb, error=warning)
+    _state.update(searcher=searcher, embedder=emb, error=warning, cfg=cfg)
     return searcher, warning
+
+
+#: Seconds the staleness probe may spend per response before the rest of the
+#: projects go unflagged. A warning that slows search is tolerated; one that
+#: breaks it is worse than the bug it warns about.
+STALE_PROBE_BUDGET_S = 2.0
+
+#: How long a project's probe result is reused across responses. The answer
+#: changes when a commit lands or a session ends, neither of which happens
+#: several times a minute.
+STALE_PROBE_TTL_S = 60.0
+
+_stale_cache: dict[str, tuple[float, object]] = {}
+
+
+def _stale_entries(names: set[str]) -> dict[str, object]:
+    """Curated-notes staleness for the named projects, probed at most once
+    per TTL and never past the budget. Raises on a broken probe; the caller
+    turns that into silence."""
+    import time
+
+    from .distill import STATUS_STALE, stale_notes
+
+    cfg = _state.get("cfg")
+    if cfg is None:
+        return {}
+    start = time.monotonic()
+    out: dict[str, object] = {}
+    for name in sorted(names):
+        hit = _stale_cache.get(name.lower())
+        if hit is not None and start - hit[0] < STALE_PROBE_TTL_S:
+            if hit[1] is not None:
+                out[name] = hit[1]
+            continue
+        if time.monotonic() - start > STALE_PROBE_BUDGET_S:
+            break
+        entries = stale_notes(cfg, project=name)
+        entry = next((e for e in entries if e.status == STATUS_STALE), None)
+        _stale_cache[name.lower()] = (time.monotonic(), entry)
+        if entry is not None:
+            out[name] = entry
+    return out
+
+
+def _stale_banner(names: set[str]) -> list[str]:
+    """One line per stale project among *names*, or nothing. Any failure in
+    the probe is swallowed: the notes are still returned, unlabelled, which
+    is exactly the pre-existing behaviour and not a regression."""
+    if not names:
+        return []
+    try:
+        entries = _stale_entries(names)
+    except Exception:  # noqa: BLE001 - degrade to silence, never to an error
+        return []
+    lines = []
+    for name, e in entries.items():
+        lines.append(
+            f"NOTE: curated notes for {name} are {e.gap_days} day(s) behind their project -- "
+            f"{e.summary()}. Verify current state against the repo."
+        )
+    return lines
 
 
 #: Prepended when the corpus probably does not cover the query at all.
@@ -161,6 +222,8 @@ def lexicon_search(
             f"{ABSENT_BANNER} (median confidence {median:.2f}, "
             f"below {CONFIDENCE_ABSENT_MEDIAN:.2f})"
         )
+    lines.extend(_stale_banner({r.project for r in results
+                                if r.source_type == "lexicon" and r.project}))
     lines.append("")
     for i, r in enumerate(results, 1):
         kind = f"/{r.chunk_kind}" if r.chunk_kind != "prose" else ""
@@ -203,6 +266,9 @@ def lexicon_read(
         f"project={data.get('project') or '-'}  date={data.get('doc_date') or '-'}  "
         f"chunks={data.get('chunk_count')}\n{REMINDER}\n"
     )
+    if data["source_type"] == "lexicon" and data.get("project"):
+        for line in _stale_banner({data["project"]}):
+            header += line + "\n"
     return header + "\n" + data["text"]
 
 

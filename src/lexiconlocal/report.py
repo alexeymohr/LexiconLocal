@@ -398,21 +398,30 @@ def build_report(cfg: Config) -> Report:
     # agent reads first -- describes last month. That is worse than no note,
     # because a note reads as authoritative. Reported every night; nothing here
     # changes the verdict, because ingest is healthy and the gap is editorial.
-    from .distill import STALE_NOTES_DAYS, stale_notes
-    stale = stale_notes(cfg)
+    # The probe reads each project's repo at report time and stores nothing.
+    from .distill import STATUS_STALE, STATUS_UNKNOWN, stale_notes
+    entries = stale_notes(cfg)
+    stale = [e for e in entries if e.status == STATUS_STALE]
+    unknown = [e for e in entries if e.status == STATUS_UNKNOWN]
     out.append("")
-    out.append(f"Stale notes (curated notes trailing raw material by >= {STALE_NOTES_DAYS} days)")
+    out.append("Stale notes (curated notes with project activity since they were written)")
     out.append("-" * 72)
     if stale:
         out.append(f"  STALE NOTES: {len(stale)} project(s) -- run `lexicon distill --stale` "
                    f"for the pass prompt")
         for e in stale[:10]:
-            out.append(f"  {e.project:<28} notes {e.notes_date} | activity {e.activity_date} "
-                       f"| {e.gap_days:>3}d behind | {e.newer_docs} newer doc(s)")
+            out.append(f"  {e.project:<28} {e.gap_days:>3}d behind | {e.summary()}")
         if len(stale) > 10:
             out.append(f"  ... and {len(stale) - 10} more")
     else:
-        out.append("  none -- every distilled project's notes are within the window")
+        out.append("  none -- every probed project's notes are current")
+    if unknown:
+        out.append(f"  UNKNOWN: {len(unknown)} project(s) whose repo could not be probed -- "
+                   f"not fresh, not seen. See OPERATIONS.md.")
+        for e in unknown[:10]:
+            out.append(f"  {e.project:<28} {e.reason}")
+        if len(unknown) > 10:
+            out.append(f"  ... and {len(unknown) - 10} more")
 
     # ---- last run ----------------------------------------------------------
     out.append("")
