@@ -592,3 +592,70 @@ def test_init_index_template_parses_as_empty(tmp_path: Path):
     idx = load_project_index(root / "INDEX.md", {})
     assert idx.known == set()
     assert idx.resolve("Anything") == ["Anything"]
+
+
+# ---------------------------------------------------------------------------
+# Stale notes: curated notes that have fallen behind their own raw material
+# ---------------------------------------------------------------------------
+
+def _shift_repo_docs(cfg, project: str, to_date: str) -> None:
+    """Make every non-lexicon document of *project* look freshly written."""
+    import sqlite3
+    conn = sqlite3.connect(cfg.db_path)
+    conn.execute(
+        "UPDATE documents SET doc_date=? WHERE LOWER(project)=LOWER(?) AND source_type<>'lexicon'",
+        (to_date, project),
+    )
+    conn.execute(
+        "UPDATE documents SET doc_date='2026-01-01' WHERE LOWER(project)=LOWER(?) AND source_type='lexicon'",
+        (project,),
+    )
+    conn.commit(); conn.close()
+
+
+def test_stale_notes_flags_a_project_whose_material_outran_its_notes(indexed_tree):
+    """The case the backlog cannot see: notes exist, and describe last month."""
+    from lexiconlocal.distill import stale_notes
+
+    cfg = indexed_tree
+    _shift_repo_docs(cfg, "Forge", "2026-02-15")     # 45 days after the notes
+    flagged = {e.project: e for e in stale_notes(cfg)}
+    assert "forge" in flagged, flagged
+    e = flagged["forge"]
+    assert e.notes_date == "2026-01-01" and e.activity_date == "2026-02-15"
+    assert e.gap_days == 45
+    assert e.newer_docs >= 1, "must count the material that arrived after the notes"
+
+
+def test_stale_notes_respects_the_threshold(indexed_tree):
+    from lexiconlocal.distill import STALE_NOTES_DAYS, stale_notes
+
+    cfg = indexed_tree
+    _shift_repo_docs(cfg, "Forge", "2026-01-04")     # 3 days: inside the window
+    assert STALE_NOTES_DAYS > 3
+    assert "forge" not in {e.project for e in stale_notes(cfg)}
+    assert "forge" in {e.project for e in stale_notes(cfg, threshold_days=1)}
+
+
+def test_stale_notes_ignores_projects_with_nothing_to_compare(indexed_tree):
+    """No notes, or no raw material, is the backlog's business, not this check's."""
+    from lexiconlocal.distill import stale_notes
+
+    for e in stale_notes(indexed_tree):
+        assert e.notes_date and e.activity_date
+        assert e.activity_date > e.notes_date
+
+
+def test_stale_notes_never_alters_the_report_verdict(indexed_tree):
+    """Editorial lag is reported loudly but is not an ingest failure."""
+    from lexiconlocal.distill import stale_notes
+    from lexiconlocal.report import build_report
+
+    cfg = indexed_tree
+    _shift_repo_docs(cfg, "Forge", "2026-03-01")
+    assert stale_notes(cfg), "precondition: something must be stale"
+    rep = build_report(cfg)
+    text = "\\n".join(rep.lines)
+    assert "STALE NOTES: 1 project(s)" in text
+    assert "forge" in text
+    assert rep.exit_code == 0, "stale notes must not fail the nightly job"

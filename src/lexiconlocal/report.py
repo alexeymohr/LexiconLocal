@@ -393,6 +393,27 @@ def build_report(cfg: Config) -> Report:
         else:
             out.append(line)
 
+    # ---- stale notes -------------------------------------------------------
+    # Capture can be current to the hour while the curated layer -- the one an
+    # agent reads first -- describes last month. That is worse than no note,
+    # because a note reads as authoritative. Reported every night; nothing here
+    # changes the verdict, because ingest is healthy and the gap is editorial.
+    from .distill import STALE_NOTES_DAYS, stale_notes
+    stale = stale_notes(cfg)
+    out.append("")
+    out.append(f"Stale notes (curated notes trailing raw material by >= {STALE_NOTES_DAYS} days)")
+    out.append("-" * 72)
+    if stale:
+        out.append(f"  STALE NOTES: {len(stale)} project(s) -- run `lexicon distill --stale` "
+                   f"for the pass prompt")
+        for e in stale[:10]:
+            out.append(f"  {e.project:<28} notes {e.notes_date} | activity {e.activity_date} "
+                       f"| {e.gap_days:>3}d behind | {e.newer_docs} newer doc(s)")
+        if len(stale) > 10:
+            out.append(f"  ... and {len(stale) - 10} more")
+    else:
+        out.append("  none -- every distilled project's notes are within the window")
+
     # ---- last run ----------------------------------------------------------
     out.append("")
     out.append("Last ingest run")

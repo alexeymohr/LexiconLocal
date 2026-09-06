@@ -300,9 +300,42 @@ def cmd_distill(args: argparse.Namespace) -> int:
     DESIGN.md §7 keeps distillation lazy on purpose. This does not change that;
     it just stops the backlog from being invisible.
     """
-    from .distill import alias_suppressions, distill_prompt, distillation_backlog
+    from .distill import (
+        alias_suppressions,
+        distill_prompt,
+        distillation_backlog,
+        stale_notes,
+    )
 
     cfg = load_config(args.config)
+
+    if args.stale:
+        # Notes that exist but have fallen behind. The backlog cannot see these
+        # -- it lists only projects with no notes at all -- and they are the
+        # more misleading case, because a stale note reads as authoritative.
+        stale = stale_notes(cfg, limit=args.limit)
+        if args.json:
+            print(json.dumps([e.as_dict() for e in stale], indent=2))
+            return 0
+        if not stale:
+            print("No stale notes — every distilled project's notes are within the window.")
+            return 0
+        if args.suggest:
+            target = args.project or stale[0].project
+            print(f"# Update pass for {target} (notes behind its raw material)\n")
+            print(distill_prompt(cfg, target))
+            return 0
+        print(f"{len(stale)} project(s) whose curated notes trail their raw material")
+        print(f"{'project':<28} {'notes':>11} {'activity':>11} {'behind':>7} {'newer docs':>11}")
+        print("-" * 72)
+        for e in stale:
+            print(f"{e.project[:28]:<28} {e.notes_date:>11} {e.activity_date:>11} "
+                  f"{e.gap_days:>6}d {e.newer_docs:>11,}")
+        print()
+        print("An update pass, not a backfill: read the existing notes first, then the "
+              "material newer than them. `lexicon distill --stale --suggest` prints the prompt.")
+        return 0
+
     backlog = distillation_backlog(cfg, limit=args.limit)
 
     if args.suggest:
@@ -407,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
     p_distill.add_argument("--suggest", action="store_true",
                            help="print the DESIGN §7 distillation prompt, pre-filled")
     p_distill.add_argument("--json", action="store_true")
+    p_distill.add_argument("--stale", action="store_true",
+                           help="projects whose notes have fallen behind their raw material")
     p_distill.set_defaults(func=cmd_distill)
 
     p_report = sub.add_parser("report", help="coverage and health report")

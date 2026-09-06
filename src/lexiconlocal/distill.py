@@ -234,6 +234,92 @@ def distillation_backlog(cfg: Config, limit: int | None = None) -> list[BacklogE
     return out[:limit] if limit else out
 
 
+#: Days a project's curated notes may trail its newest raw material before the
+#: notes are reported as stale. Measured once: an actively shipping product
+#: went ten days between a release and the note recording it, and every session
+#: in between read a confidently written, wrong version number -- worse than no
+#: note, because a note reads as authoritative. A starting point, not a truth.
+STALE_NOTES_DAYS = 7
+
+
+@dataclass
+class StaleEntry:
+    project: str
+    notes_date: str
+    activity_date: str
+    gap_days: int
+    newer_docs: int
+
+    def as_dict(self) -> dict:
+        return {
+            "project": self.project,
+            "notes_date": self.notes_date,
+            "activity_date": self.activity_date,
+            "gap_days": self.gap_days,
+            "newer_docs": self.newer_docs,
+        }
+
+
+def stale_notes(
+    cfg: Config, threshold_days: int | None = None, limit: int | None = None
+) -> list[StaleEntry]:
+    """Projects whose curated notes have fallen behind their own raw material.
+
+    `distillation_backlog` sees only projects with *no* notes. A project whose
+    notes exist but describe last month is invisible to it, and is the more
+    dangerous case: an agent following the convention reads `overview.md`
+    first and gets a clean, authoritative, stale answer while the transcripts
+    beside it hold the current one.
+
+    Entirely index-derived -- newest lexicon-tier date against newest
+    non-lexicon date per project, aliases folded in the same way the backlog
+    folds them -- so it is rebuildable from the files like everything else.
+    """
+    from datetime import date
+
+    threshold = STALE_NOTES_DAYS if threshold_days is None else threshold_days
+    conn = dbmod.connect(cfg.db_path, read_only=True)
+    try:
+        rows = conn.execute(
+            """
+            SELECT project, source_type, doc_date FROM documents
+            WHERE project IS NOT NULL AND project <> ''
+              AND doc_date IS NOT NULL AND doc_date <> ''
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    by_name: dict[str, list[tuple[bool, str]]] = {}
+    for r in rows:
+        by_name.setdefault(r["project"].lower(), []).append(
+            (r["source_type"] == "lexicon", r["doc_date"][:10])
+        )
+
+    renames = _renames(cfg)
+    out: list[StaleEntry] = []
+    for pdir in project_note_dirs(cfg.lexicon_root):
+        name = pdir.name.lower()
+        names = {name} | renames.get(name, set())
+        dated = [d for n in names for d in by_name.get(n, [])]
+        note_dates = [d for curated, d in dated if curated]
+        raw_dates = [d for curated, d in dated if not curated]
+        if not note_dates or not raw_dates:
+            continue  # nothing indexed on one side; nothing to compare
+        notes_date, activity_date = max(note_dates), max(raw_dates)
+        if activity_date <= notes_date:
+            continue
+        try:
+            gap = (date.fromisoformat(activity_date) - date.fromisoformat(notes_date)).days
+        except ValueError:
+            continue
+        newer = sum(1 for curated, d in dated if not curated and d > notes_date)
+        if gap >= threshold and newer > 0:
+            out.append(StaleEntry(pdir.name, notes_date, activity_date, gap, newer))
+    out.sort(key=lambda e: (-e.gap_days, -e.newer_docs, e.project))
+    return out[:limit] if limit else out
+
+
 DISTILL_PROMPT = """\
 Distill this project's history into the Lexicon. Start with the repo's own
 docs (PROJECT_OVERVIEW.md, CONTEXT.md, docs/ mission briefs) — link to them,

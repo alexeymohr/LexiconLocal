@@ -235,6 +235,15 @@ else
   else
     say "report: ok ($(printf '%s' "$REPORT_OUT" | grep -E '^  VERDICT' | sed 's/^ *//'))"
   fi
+  # Stale curated notes are an editorial gap, not an ingest failure: they never
+  # change the verdict, but they get their own line so a week of them cannot
+  # hide inside a healthy-looking log.
+  STALE_LINE=$(printf '%s' "$REPORT_OUT" | grep -E '^  STALE NOTES:' | sed 's/^ *//')
+  if [ -n "$STALE_LINE" ]; then
+    say "$STALE_LINE"
+  else
+    say "stale notes: none"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

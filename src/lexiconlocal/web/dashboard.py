@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ..config import Config
 from ..report import health
-from ..distill import distillation_backlog
+from ..distill import distillation_backlog, stale_notes
 from . import notes
 
 #: Health is expensive to compute -- the integrity anti-join alone scans every
@@ -222,6 +222,9 @@ def build_dashboard(cfg: Config) -> dict:
         # backlog visible instead of implicit (Phase 5 D5).
         "distillation_backlog": [e.as_dict()
                                  for e in distillation_backlog(cfg, limit=BACKLOG_SHOWN)],
+        # Notes that exist but trail their own raw material -- the case the
+        # backlog cannot see, and the more misleading one.
+        "stale_notes": [e.as_dict() for e in stale_notes(cfg, limit=BACKLOG_SHOWN)],
         "health": cached_health(cfg),
     }
 
@@ -304,6 +307,20 @@ def render_home_md(data: dict) -> str:
         for e in backlog:
             out.append(f"| {e['project']} | {e['documents']:,} "
                        f"| {e['last_activity'] or '—'} |")
+
+    stale = data.get("stale_notes") or []
+    if stale:
+        out.append("\n## Notes behind their material\n")
+        out.append("Curated notes exist but newer raw material has arrived since they were "
+                   "written. An agent reading `overview.md` first gets an authoritative, "
+                   "out-of-date answer. `lexicon distill --stale --suggest` prints the update "
+                   "prompt.\n")
+        out.append("| Project | Notes | Activity | Behind | Newer docs |")
+        out.append("|---|---|---|---:|---:|")
+        for e in stale:
+            out.append(f"| [{e['project']}](projects/{e['project']}/overview.md) "
+                       f"| {e['notes_date']} | {e['activity_date']} | {e['gap_days']}d "
+                       f"| {e['newer_docs']:,} |")
 
     out.append("\n## Recent activity\n")
     for e in data["recent_log"]:

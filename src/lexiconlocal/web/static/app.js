@@ -116,6 +116,10 @@ async function home() {
     <h2>Open questions</h2>
     <div class="card rows">${d.open_questions.map(qRow).join('') || empty('nothing outstanding')}</div>
 
+    <h2>Notes behind their material</h2>
+    <p class="subtitle">Curated notes exist, but newer raw material has arrived since — an agent reading the notes first gets an authoritative, out-of-date answer.</p>
+    <div class="card rows">${(d.stale_notes || []).map(staleRow).join('') || empty('every distilled project is within the window')}</div>
+
     <h2>Not yet distilled</h2>
     <p class="subtitle">Indexed and searchable, but with no curated notes — searchable, not yet learnable.</p>
     <div class="card rows">${(d.distillation_backlog || []).map(backlogRow).join('') || empty('every indexed project has notes')}</div>
@@ -141,6 +145,14 @@ const backlogRow = (e) => `
     <span class="what">${esc(e.project)}
       <div class="sub">${e.documents.toLocaleString()} documents · ${e.chunks.toLocaleString()} chunks · raw only</div></span>
     <span class="who"><span class="pill unknown">not distilled</span></span>
+  </div>`;
+
+const staleRow = (e) => `
+  <div class="row">
+    <span class="when">${esc(e.activity_date)}</span>
+    <span class="what"><a href="/project?name=${encodeURIComponent(e.project)}" data-nav>${esc(e.project)}</a>
+      <div class="sub">notes ${esc(e.notes_date)} · ${e.newer_docs.toLocaleString()} newer document(s)</div></span>
+    <span class="who"><span class="pill unknown">${e.gap_days}d behind</span></span>
   </div>`;
 
 const logRow = (e) => `
