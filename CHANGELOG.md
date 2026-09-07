@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
+
+Curated notes now know when they are stale, and data files can be documents.
+`PIPELINE_VERSION` 8: a re-parse on the next `lexicon index`, not a re-embed.
 
 ### Fixed — curated notes did not know they were stale
 
