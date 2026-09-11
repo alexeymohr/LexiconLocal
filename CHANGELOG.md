@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.4
+
+A scoped search now reads only the project it was asked about, and the
+supervision check stopped raising UNKNOWN for projects it could in fact
+answer. Schema 4: the next `lexicon index` rebuilds the vector table in
+place, carrying the existing embeddings across rather than recomputing them.
+No `PIPELINE_VERSION` bump and no reparse.
 
 ### Fixed — a project-scoped vector search read the whole corpus
 
