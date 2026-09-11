@@ -604,22 +604,27 @@ def test_filter_scoping_is_decided_by_selectivity_not_by_filter_type(indexed, mo
     s.close()
 
 
-def test_large_project_falls_back_to_the_global_pool(indexed):
-    """Above EXACT_SCAN_MAX_CHUNKS an exact scan costs more than it is worth.
+def test_large_project_reads_its_own_partition_not_the_whole_corpus(indexed):
+    """Above EXACT_SCAN_MAX_CHUNKS a project query reads its own vector shard.
 
-    The lexical leg stays exactly scoped either way, which is what makes the
-    fallback safe: it alone guarantees a full page of in-project results.
+    The exact scan really is unaffordable at that size -- it is slower than a
+    global KNN, not faster, because `vec_distance_l2` in a SELECT list goes
+    through SQL row by row. But the answer is not to give up on scoping: since
+    schema 4 the vector table is partitioned by project, so the optimised KNN
+    can be pointed at one shard. That is cheaper than going global *and* it
+    cannot starve, which the global fallback can.
     """
     import lexiconlocal.search as search_mod
 
     cfg, _ = indexed
     s = Searcher(cfg, FakeEmbedder())
-    calls: list[tuple[str, int, list[str] | None]] = []
+    calls: list[tuple] = []
     real_vec, real_fts = s._vec_leg, s._fts_leg
-    s._vec_leg = lambda q, limit, projects=None: (
-        calls.append(("vec", limit, projects)) or real_vec(q, limit, projects))
-    s._fts_leg = lambda q, limit, projects=None: (
-        calls.append(("fts", limit, projects)) or real_fts(q, limit, projects))
+    s._vec_leg = lambda q, limit, filters=None, partitions=None: (
+        calls.append(("vec", limit, filters, partitions))
+        or real_vec(q, limit, filters, partitions))
+    s._fts_leg = lambda q, limit, filters=None: (
+        calls.append(("fts", limit, filters)) or real_fts(q, limit, filters))
 
     original = search_mod.EXACT_SCAN_MAX_CHUNKS
     try:
@@ -628,11 +633,92 @@ def test_large_project_falls_back_to_the_global_pool(indexed):
     finally:
         search_mod.EXACT_SCAN_MAX_CHUNKS = original
 
-    kinds = dict((c[0], c) for c in calls)
-    assert kinds["fts"][2], "the lexical leg must stay scoped even on the fallback"
-    assert kinds["vec"][2] is None, "the vector leg must go global on the fallback"
-    assert kinds["vec"][1] == search_mod.BROAD_CANDIDATES
+    kinds = {c[0]: c for c in calls}
+    assert kinds["fts"][2], "the lexical leg must stay scoped"
+    assert kinds["vec"][3], "the vector leg must name a partition, not go global"
+    assert "forge" in [p.lower() for p in kinds["vec"][3]]
+    assert kinds["vec"][1] == search_mod.BROAD_CANDIDATES, (
+        "the pool must stay the size the global branch used -- speed here comes "
+        "from reading the right shard, not from asking for fewer candidates")
     s.close()
+
+
+def test_a_non_project_filter_above_the_cutoff_still_goes_global(indexed):
+    """A source type or a date range has no shard to read. The fallback stays,
+    narrowed to the case that still needs it."""
+    import lexiconlocal.search as search_mod
+
+    cfg, _ = indexed
+    s = Searcher(cfg, FakeEmbedder())
+    calls: list[tuple] = []
+    real_vec = s._vec_leg
+    s._vec_leg = lambda q, limit, filters=None, partitions=None: (
+        calls.append((limit, filters, partitions))
+        or real_vec(q, limit, filters, partitions))
+
+    original = search_mod.EXACT_SCAN_MAX_CHUNKS
+    try:
+        search_mod.EXACT_SCAN_MAX_CHUNKS = 0
+        s.search("AAF", source_type="repo-doc", limit=10)
+    finally:
+        search_mod.EXACT_SCAN_MAX_CHUNKS = original
+
+    assert calls and calls[0][2] is None, "no project means no partition to read"
+    assert calls[0][0] == search_mod.BROAD_CANDIDATES
+    s.close()
+
+
+def test_the_vector_table_is_partitioned_and_rows_carry_their_project(indexed):
+    """The partition value is what makes the scoped KNN possible, so it has to
+    actually be written -- an empty column would silently return nothing."""
+    from lexiconlocal import db as dbmod
+
+    cfg, _ = indexed
+    conn = dbmod.connect(cfg.db_path)
+    try:
+        assert dbmod.vectors_are_partitioned(conn)
+        rows = conn.execute(
+            "SELECT DISTINCT project FROM chunk_vecs WHERE project <> ''"
+        ).fetchall()
+        assert rows, "vectors were written with no partition value"
+        assert all(p[0] == p[0].lower() for p in rows), "partitions must be lowered"
+    finally:
+        conn.close()
+
+
+def test_migrating_an_unpartitioned_index_keeps_every_vector(indexed):
+    """The vectors are the expensive part of the index. A schema change that
+    exists to add a column derived from `documents` must not recompute them."""
+    from lexiconlocal import db as dbmod
+
+    cfg, _ = indexed
+    conn = dbmod.connect(cfg.db_path)
+    try:
+        before = conn.execute("SELECT chunk_id FROM chunk_vecs ORDER BY chunk_id").fetchall()
+        dims = int(dbmod.get_meta(conn, "embed_dims"))
+
+        # Rebuild the pre-schema-4 shape, vectors intact, partition column gone.
+        conn.execute("CREATE TABLE old_vecs(chunk_id INTEGER PRIMARY KEY, embedding BLOB)")
+        conn.execute("INSERT INTO old_vecs SELECT chunk_id, embedding FROM chunk_vecs")
+        conn.execute("DROP TABLE chunk_vecs")
+        conn.execute(
+            f"CREATE VIRTUAL TABLE chunk_vecs USING vec0("
+            f"chunk_id INTEGER PRIMARY KEY, embedding FLOAT[{dims}])"
+        )
+        conn.execute("INSERT INTO chunk_vecs SELECT chunk_id, embedding FROM old_vecs")
+        conn.execute("DROP TABLE old_vecs")
+        conn.commit()
+        assert not dbmod.vectors_are_partitioned(conn), "precondition: schema 3 shape"
+
+        moved = dbmod.migrate_vector_partitions(conn, dims)
+        assert dbmod.vectors_are_partitioned(conn)
+        assert moved == len(before)
+        after = conn.execute("SELECT chunk_id FROM chunk_vecs ORDER BY chunk_id").fetchall()
+        assert after == before, "every vector must survive the migration"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunk_vecs WHERE project <> ''").fetchone()[0] > 0
+    finally:
+        conn.close()
 
 
 def test_the_selectivity_probe_never_touches_the_vector_table(indexed):

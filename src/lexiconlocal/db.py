@@ -14,7 +14,7 @@ from typing import Iterable
 
 import sqlite_vec
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -127,9 +127,60 @@ def init_schema(conn: sqlite3.Connection, embed_dims: int) -> None:
     conn.executescript(SCHEMA)
     conn.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vecs USING vec0("
-        f"chunk_id INTEGER PRIMARY KEY, embedding FLOAT[{embed_dims}])"
+        f"chunk_id INTEGER PRIMARY KEY, project TEXT PARTITION KEY, "
+        f"embedding FLOAT[{embed_dims}])"
     )
     conn.commit()
+
+
+def vectors_are_partitioned(conn: sqlite3.Connection) -> bool:
+    """Whether `chunk_vecs` carries the project partition key (schema 4)."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunk_vecs'"
+    ).fetchone()
+    return bool(row) and "partition key" in ((row[0] or "").lower())
+
+
+def migrate_vector_partitions(conn: sqlite3.Connection, embed_dims: int) -> int:
+    """Rebuild `chunk_vecs` with a project partition key, keeping the vectors.
+
+    A `vec0` table cannot be renamed -- its shadow tables keep the original
+    name -- so the replacement has to be created under the final name, which
+    means dropping the original first. The embeddings are parked in an
+    ordinary table for the duration: they are the one expensive thing in the
+    index and nothing about them changes here, so re-embedding to acquire a
+    column that is derived from `documents` would be absurd.
+
+    Returns the number of vectors carried across.
+    """
+    conn.execute("DROP TABLE IF EXISTS chunk_vecs_migration")
+    conn.execute(
+        "CREATE TABLE chunk_vecs_migration("
+        "chunk_id INTEGER PRIMARY KEY, project TEXT, embedding BLOB)"
+    )
+    conn.execute(
+        """
+        INSERT INTO chunk_vecs_migration(chunk_id, project, embedding)
+        SELECT v.chunk_id, LOWER(COALESCE(d.project, '')), v.embedding
+        FROM chunk_vecs v
+        JOIN chunks c    ON c.id = v.chunk_id
+        JOIN documents d ON d.id = c.doc_id
+        """
+    )
+    n = conn.execute("SELECT COUNT(*) FROM chunk_vecs_migration").fetchone()[0]
+    conn.execute("DROP TABLE chunk_vecs")
+    conn.execute(
+        f"CREATE VIRTUAL TABLE chunk_vecs USING vec0("
+        f"chunk_id INTEGER PRIMARY KEY, project TEXT PARTITION KEY, "
+        f"embedding FLOAT[{embed_dims}])"
+    )
+    conn.execute(
+        "INSERT INTO chunk_vecs(chunk_id, project, embedding) "
+        "SELECT chunk_id, project, embedding FROM chunk_vecs_migration"
+    )
+    conn.execute("DROP TABLE chunk_vecs_migration")
+    conn.commit()
+    return n
 
 
 def get_meta(conn: sqlite3.Connection, key: str) -> str | None:

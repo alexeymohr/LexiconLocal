@@ -466,7 +466,8 @@ class Searcher:
         return dbmod.serialize_f32(vec)
 
     def _vec_leg(
-        self, query: str, limit: int, filters: "_Filters | None" = None
+        self, query: str, limit: int, filters: "_Filters | None" = None,
+        partitions: list[str] | None = None,
     ) -> list[tuple[int, int, float]]:
         """Nearest chunks: KNN over everything, or an exact scan inside *filters*.
 
@@ -482,12 +483,29 @@ class Searcher:
         `vec_distance_l2` and not `vec_distance_cosine`: the KNN branch returns
         L2, and the two legs must produce distances on the same scale or the
         confidence factor built on them means different things in each. See D4.
+
+        *partitions* takes the third route, and it is the fast one: since
+        schema 4 the vector table declares `project` as a `vec0` partition key,
+        so the optimised KNN can be told which shard to read. That is both
+        quicker than the global KNN (it touches one project's vectors instead
+        of the whole corpus) and quicker than the exact scan by a wide margin,
+        because `MATCH ... k = ?` runs sqlite-vec's own routine while
+        `vec_distance_l2` in a SELECT list deserializes every row through SQL.
+        It also cannot starve, which the global KNN can.
         """
         q = self._query_vector(query)
         if q is None:
             return []
         try:
-            if filters is not None and filters.any_active:
+            if partitions:
+                ph = ",".join("?" for _ in partitions)
+                rows = self.conn.execute(
+                    f"SELECT chunk_id, distance FROM chunk_vecs "
+                    f"WHERE embedding MATCH ? AND k = ? AND project IN ({ph}) "
+                    f"ORDER BY distance",
+                    (q, limit, *(p.lower() for p in partitions)),
+                ).fetchall()
+            elif filters is not None and filters.any_active:
                 pred, params = filters.sql()
                 join = "JOIN documents d ON d.id = c.doc_id" if filters.needs_documents else ""
                 rows = self.conn.execute(
@@ -544,12 +562,26 @@ class Searcher:
                 # only return rows the filter is about to discard.
                 vec = []
             elif self._eligible_chunk_count(filters) <= EXACT_SCAN_MAX_CHUNKS:
+                # Small enough that the exact scan is affordable, and it applies
+                # every filter rather than the project alone.
                 vec = self._vec_leg(query, SCOPED_CANDIDATES, filters)
+            elif projects:
+                # Above the cutoff, but scoped to a project: read that shard
+                # with the optimised KNN. The pool stays BROAD_CANDIDATES --
+                # the same size the global branch below used -- so nothing is
+                # traded away for the speed: the candidates are simply drawn
+                # from the project instead of from the whole corpus, where most
+                # of them were discarded moments later. On the largest project
+                # here that is 1,600 in-project candidates against roughly 890
+                # the global pool happened to contain, and it cannot starve on
+                # a small project, where the global pool routinely returned
+                # none at all.
+                vec = self._vec_leg(query, BROAD_CANDIDATES, partitions=list(projects))
             else:
-                # Above the cutoff an exact scan stops being affordable, so the
-                # vector leg stays global. Lexical starvation is fixed; a
-                # vector-only match outside the global top-k still cannot
-                # surface for a broad filter. Stated, not hidden.
+                # A non-project filter above the cutoff -- a source type, a date
+                # range -- has no shard to read, so the vector leg stays global.
+                # Lexical starvation is fixed; a vector-only match outside the
+                # global top-k still cannot surface here. Stated, not hidden.
                 vec = self._vec_leg(query, BROAD_CANDIDATES)
         else:
             fts = self._fts_leg(query, CANDIDATES)

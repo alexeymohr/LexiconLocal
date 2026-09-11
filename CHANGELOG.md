@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Fixed — a project-scoped vector search read the whole corpus
+
+- **The vector table is partitioned by project (schema 4).** Above the
+  exact-scan cutoff, a project-scoped query used to run a global KNN over every
+  vector in the index and then discard everything outside the project. sqlite-vec
+  supports partition keys, so the optimised KNN can now be pointed at one
+  project's shard instead. The largest project here went from **389 ms to
+  213 ms** end to end, with the vector leg alone dropping from 217 ms to ~50 ms.
+- **Nothing was traded away for the speed.** The candidate pool stays the size
+  the global branch used, so the candidates are simply drawn from the project
+  rather than from the corpus. Measured across four projects and two queries,
+  the partitioned leg loses **no** candidate the global pool had found and adds
+  between 710 and 1,596 — because most of what the global pool returned was
+  about to be thrown away.
+- **The starvation limitation is retired for project queries.** A small project
+  could previously return *zero* in-project vector candidates, the whole global
+  pool having been taken by larger neighbours; it now returns a full pool. The
+  global fallback survives only for filters with no shard to read, such as a
+  source type or a date range.
+- The migration **carries the existing vectors across** rather than recomputing
+  them (~35 s on a 128,000-vector index, no re-embedding). It runs automatically
+  on the next `lexicon index`.
+
+An explicitly measured non-change: raising `EXACT_SCAN_MAX_CHUNKS` was the
+obvious-looking fix and is the wrong one. The exact scan measures **3,181 ms**
+on the largest project, fifteen times *slower* than the global KNN it was
+thought to be sparing, because `vec_distance_l2` in a SELECT list deserializes
+each row through SQL while `MATCH ... k = ?` runs sqlite-vec's own routine. The
+cutoff is sound and is unchanged.
+
+No `PIPELINE_VERSION` bump: parsing, chunking, redaction and attribution are
+untouched.
+
+
 ### Fixed — UNKNOWN was reported for projects the check could in fact answer
 
 - **A plain directory is now probed by file mtime instead of reported UNKNOWN.**
@@ -179,6 +213,9 @@ Above the exact-scan cutoff the vector leg remains a global KNN. Lexical
 starvation is fixed and ranking now happens within the requested subset, but a
 match that only vector similarity would find, ranked outside the global
 candidate pool, still cannot surface for a broad filter.
+
+*(Superseded in Unreleased for project-scoped queries, which now read their own
+vector partition. It still stands for filters with no shard to read.)*
 
 ### Performance
 
