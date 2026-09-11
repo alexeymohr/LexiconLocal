@@ -76,6 +76,12 @@ class Config:
     #: rather than config: a generated edition, an export whose records are
     #: the project's output. Nothing else with a .json suffix is indexed.
     json_documents: list[str] = field(default_factory=list)
+    #: Notes-dir names (lowered) whose project has no repository anywhere and
+    #: never will -- an installed application being documented, a body of work
+    #: that lives only as notes. Declared so the staleness check reports them
+    #: from their indexed documents alone instead of alarming every night
+    #: about a repo that was never going to exist.
+    no_repo: set = field(default_factory=set)
     #: Notes-dir name (lowered) -> repo-relative globs of a project's *content
     #: stream*: files that are its output rather than changes to it. They are
     #: indexed and searchable, but their arrival does not make the curated
@@ -167,6 +173,11 @@ def load_config(path: Path | None = None) -> Config:
         exclude_dirs=list(raw.get("exclude_dirs") or []),
         exclude_files=list(raw.get("exclude_files") or []),
         json_documents=[str(g) for g in (raw.get("json_documents") or [])],
+        no_repo={
+            str(n).strip().lower()
+            for n in ((raw.get("staleness") or {}).get("no_repo") or [])
+            if str(n).strip()
+        },
         content_streams={
             str(k).strip().lower(): [str(g) for g in (v or [])]
             for k, v in ((raw.get("staleness") or {}).get("content_streams") or {}).items()

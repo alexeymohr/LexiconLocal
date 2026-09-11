@@ -270,6 +270,9 @@ class StaleEntry:
     reason: str | None = None
     #: Content-stream files seen since the notes: reported, never counted.
     stream_files: int = 0
+    #: Which probe answered: ``git``, ``mtime`` (a plain directory), or
+    #: ``documents`` (a project declared to have no repo at all).
+    activity_signal: str = "git"
 
     def as_dict(self) -> dict:
         return {
@@ -288,6 +291,7 @@ class StaleEntry:
             "repos": list(self.repos),
             "reason": self.reason,
             "stream_files": self.stream_files,
+            "activity_signal": self.activity_signal,
         }
 
     def summary(self) -> str:
@@ -304,6 +308,8 @@ class StaleEntry:
             text += f"; newest {self.newest_commit['date']} \"{self.newest_commit['subject']}\""
         if self.stream_files:
             text += f"; {self.stream_files} content-stream file(s) captured, not counted"
+        if self.activity_signal != "git":
+            text += f" [{self.activity_signal} signal: no git history to read]"
         return text
 
 
@@ -367,8 +373,9 @@ def stale_notes(
             since = stamp.ts
             notes_date = since.date().isoformat()
 
-            repos = S.resolve_repos(cfg, conn, names)
             streams = [g for n in names for g in cfg.content_streams.get(n, [])]
+            declared_no_repo = bool(names & cfg.no_repo)
+            repos = [] if declared_no_repo else S.resolve_repos(cfg, conn, names)
             activities = [
                 S.repo_activity(cfg, r, since, streams=streams,
                                 repo_prefix=S.repo_prefix(cfg, r))
@@ -377,7 +384,7 @@ def stale_notes(
             probed = [a for a in activities if a.error is None]
             failed = [a for a in activities if a.error is not None]
 
-            if not probed:
+            if not probed and not declared_no_repo:
                 reason = ("no repo found for this project" if not repos else
                           "; ".join(f"{a.repo.name}: {a.error}" for a in failed))
                 out.append(StaleEntry(
@@ -387,7 +394,10 @@ def stale_notes(
                 ))
                 continue
 
-            sig = S.sessions_after(conn, names, since, repo_resolved=True)
+            # A declared no-repo project has nothing on disk to account for its
+            # documents, so their dates are the signal rather than a duplicate
+            # of one git already gave.
+            sig = S.sessions_after(conn, names, since, repo_resolved=not declared_no_repo)
             commits = sum(len(a.commits) for a in probed)
             uncommitted = sum(len(a.uncommitted) for a in probed)
             stream_files = sum(a.stream_files for a in probed)
@@ -409,6 +419,9 @@ def stale_notes(
             if failed:
                 reason = "partly probed: " + "; ".join(
                     f"{a.repo.name}: {a.error}" for a in failed)
+            activity_signal = ("documents" if declared_no_repo
+                               else ("mtime" if any(a.signal == "mtime" for a in probed)
+                                     else "git"))
             status = STATUS_STALE if happened and gap >= threshold else STATUS_CURRENT
             if status == STATUS_CURRENT and not include_current:
                 continue
@@ -423,7 +436,7 @@ def stale_notes(
                     {"date": newest_commit.ts.astimezone(_tz.utc).date().isoformat(),
                      "subject": newest_commit.subject} if newest_commit else None),
                 repos=[str(a.repo) for a in probed], reason=reason,
-                stream_files=stream_files,
+                stream_files=stream_files, activity_signal=activity_signal,
             ))
     finally:
         conn.close()

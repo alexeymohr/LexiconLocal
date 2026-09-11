@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Fixed — UNKNOWN was reported for projects the check could in fact answer
+
+- **A plain directory is now probed by file mtime instead of reported UNKNOWN.**
+  Plenty of real projects are collections rather than codebases and were never
+  `git init`ed. Reporting one as UNKNOWN was wrong twice over: it is not
+  unknown, and an alarm that fires every night for a directory behaving
+  perfectly normally is an alarm people stop reading. The walk applies the same
+  exclusions, pointer rules and content streams the git probe does, and is
+  bounded. Measured at under half a second for a 50,000-file tree.
+- **A repository nested one level inside another project now resolves.** A site
+  that lives inside the umbrella repo publishing it has no `repo-doc` rows of
+  its own, because the indexer attributes those to the top-level directory
+  name. The fallback now looks one level down when nothing else resolved —
+  which immediately surfaced real drift that had been masked as UNKNOWN.
+- **`staleness.no_repo`** declares projects that have no repository anywhere and
+  never will, so they are answered from their indexed documents rather than
+  alarming forever.
+- Each entry now reports **which signal answered** — `git`, `mtime` or
+  `documents` — so "nothing changed" is never read as stronger than the
+  evidence behind it. UNKNOWN goes back to meaning only "the check could not
+  look".
+
+No `PIPELINE_VERSION` bump: this changes only how staleness is probed at query
+time. Nothing stored changes and no reindex is needed.
+
 ## 0.3.3
 
 Curated notes now know when they are stale, and data files can be documents.

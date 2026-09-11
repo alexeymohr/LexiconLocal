@@ -646,6 +646,20 @@ def _touch(path: Path, when: str) -> None:
     os.utime(path, (t, t))
 
 
+def _backdate_tree(root: Path, when: str) -> None:
+    """Give every file under *root* an mtime in the past.
+
+    A fixture tree is written milliseconds before the assertion, so every file
+    looks newer than the notes to an mtime probe. A real directory's files
+    carry the times they were actually written; this reproduces that.
+    """
+    from datetime import datetime
+    t = datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp()
+    for p in root.rglob("*"):
+        if p.is_file():
+            os.utime(p, (t, t))
+
+
 def _archive_session(root: Path, project_dir: Path, sid: str, first_ts: str) -> None:
     """A minimal Claude Code transcript for *project_dir* starting at *first_ts*."""
     d = root / "archive" / "claude-code" / ("-" + str(project_dir).strip("/").replace("/", "-"))
@@ -815,12 +829,95 @@ def test_stale_notes_reports_unknown_when_the_repo_is_gone(stale_tree):
     assert e.status == "unknown" and "no repo" in (e.reason or "")
 
 
-def test_stale_notes_reports_unknown_when_the_repo_is_not_git(stale_tree):
+def test_a_plain_directory_is_probed_by_mtime_not_reported_unknown(stale_tree):
+    """A project that was never `git init`ed is not unknowable.
+
+    Plenty of real projects are collections rather than codebases. Reporting
+    one as UNKNOWN every night is wrong twice: it is not unknown, and an alarm
+    that always fires stops being read.
+    """
     import shutil
     cfg = stale_tree
-    shutil.rmtree(cfg.lexicon_root.parent / "programming" / "Forge" / ".git")
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    shutil.rmtree(forge / ".git")
+    _backdate_tree(forge, BASELINE_TS)
+
+    # Nothing newer than the notes: current, on a signal that says it is weaker.
+    e = _entries(cfg, include_current=True)["forge"]
+    assert e.status == "current" and e.activity_signal == "mtime"
+    assert "no git history" in e.summary()
+
+    # A file written after the notes is real drift, and is found.
+    _write(forge / "src" / "new.py", "new = True\n")
     e = _entries(cfg)["forge"]
-    assert e.status == "unknown" and "not a git repository" in (e.reason or "")
+    assert e.status == "stale" and e.activity_signal == "mtime"
+    assert e.commits == 0 and e.uncommitted >= 1
+
+
+def test_the_mtime_probe_honours_exclusions_and_content_streams(stale_tree):
+    """The degraded probe applies the same filters the git probe does."""
+    import shutil
+    cfg = _declare_stream(stale_tree, "forge", ["out/editions/*.json"])
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    shutil.rmtree(forge / ".git")
+    _backdate_tree(forge, BASELINE_TS)
+
+    _write(forge / "node_modules" / "pkg" / "index.js", "x")   # exclude_dirs
+    _write(forge / ".DS_Store", "x")                            # exclude_files
+    _write(forge / "CLAUDE.md", "# pointer\n")                  # pointer file
+    assert _entries(cfg) == {}, "excluded paths are not drift"
+
+    _write(forge / "out" / "editions" / "2026-08-24.json", '{"headline": "e24"}')
+    e = _entries(cfg, include_current=True)["forge"]
+    assert e.status == "current" and e.stream_files == 1
+
+
+def test_stale_notes_still_reports_unknown_when_the_directory_is_gone(stale_tree):
+    """UNKNOWN keeps its meaning: the check could not look, at all."""
+    import shutil
+    cfg = stale_tree
+    shutil.rmtree(cfg.lexicon_root.parent / "programming" / "Forge")
+    e = _entries(cfg)["forge"]
+    assert e.status == "unknown" and "no repo" in (e.reason or "")
+
+
+def test_a_repo_nested_one_level_down_resolves(stale_tree):
+    """A project can live inside another project's directory and has no
+    `repo-doc` rows of its own, because those are attributed to the top-level
+    directory name."""
+    cfg = stale_tree
+    repos = cfg.lexicon_root.parent / "programming"
+    inner = _init_repo(repos / "Forge" / "sitelet", BASELINE_TS)
+    _write(cfg.lexicon_root / "projects" / "sitelet" / "overview.md", "# Sitelet\n")
+    _git(cfg.lexicon_root, "add", "-A")
+    _git(cfg.lexicon_root, "commit", "-q", "-m", "sitelet notes", when=NOTES_TS)
+
+    e = _entries(cfg, include_current=True)["sitelet"]
+    assert e.status != "unknown", e.reason
+    assert str(inner) in e.repos, e.repos
+
+
+def test_a_project_declared_to_have_no_repo_is_answered_from_documents(stale_tree):
+    """Some projects genuinely have no repository and never will -- an
+    installed application being documented, say. Declaring that is better than
+    an UNKNOWN that can never be resolved."""
+    from lexiconlocal.config import load_config
+
+    cfg = stale_tree
+    _write(cfg.lexicon_root / "projects" / "ghosttown" / "overview.md", "# Ghosttown\n")
+    _git(cfg.lexicon_root, "add", "-A")
+    _git(cfg.lexicon_root, "commit", "-q", "-m", "ghosttown notes", when=NOTES_TS)
+    assert _entries(cfg)["ghosttown"].status == "unknown", "precondition"
+
+    cfg.path.write_text(
+        cfg.path.read_text(encoding="utf-8") + "staleness:\n  no_repo:\n    - Ghosttown\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg.path)
+    assert cfg.no_repo == {"ghosttown"}
+    e = _entries(cfg, include_current=True)["ghosttown"]
+    assert e.status == "current" and e.activity_signal == "documents"
+    assert e.reason is None
 
 
 def test_stale_notes_reports_unknown_for_notes_with_no_repo_at_all(stale_tree):

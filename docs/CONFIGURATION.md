@@ -110,6 +110,18 @@ staleness:
 
 A project's *content stream*: files that are its output rather than changes to it. Keyed by the project's notes-directory name (matched case-insensitively), globs relative to the project's top-level directory — so one list covers a repo nested inside an umbrella repo. Stream files are indexed and searchable like anything else (declare them in `json_documents` if they are JSON), but the staleness check does not count a commit touching only stream paths, or an uncommitted stream file, against the curated notes: an edition landing every other day is the project *working*, not the project *changing*, and a check that is always red gets ignored. The entry still reports how many stream files arrived. Declared, never inferred from a file type: a project whose work *is* data must not be blinded by a rule that JSON does not count. Default: empty.
 
+## `staleness.no_repo`
+
+```yaml
+staleness:
+  no_repo:
+    - SomeProject
+```
+
+Projects that have no repository anywhere and never will — an installed application being documented, a body of work that lives only as notes. Listed by notes-directory name, matched case-insensitively. The staleness check skips the repo probe for these and answers from their indexed documents and sessions alone, reporting the signal as `documents`. Without this they would be reported UNKNOWN every night forever, and an alarm that can never be resolved is one people learn to skip. Do not use it to silence a project whose repo merely *moved* — fix the path instead, or the check will stop telling you the truth about it. Default: empty.
+
+Note that a project which is simply a plain directory, never `git init`ed, does **not** need this: the check falls back to a file-mtime scan for those and reports the `mtime` signal.
+
 ## What is *not* in this file
 
 - **Ranking and confidence constants** live in `src/lexiconlocal/search.py`, deliberately: they were measured against a corpus and changing one is a calibration task, not a configuration choice. `OPERATIONS.md` lists them.

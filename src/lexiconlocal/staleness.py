@@ -284,6 +284,11 @@ class RepoActivity:
     #: output, not changes to it -- seen in commits or uncommitted since the
     #: notes. Reported, never counted against the notes.
     stream_files: int = 0
+    #: Which probe produced this result: ``git`` when the repo has history to
+    #: read, ``mtime`` when it is a plain directory and file times are all
+    #: there is. A degraded signal is still an answer; it is reported as such
+    #: so nobody reads "nothing changed" as stronger than it is.
+    signal: str = "git"
     error: str | None = None
 
     @property
@@ -321,6 +326,59 @@ def _stream_candidates(rel_path: str, repo_prefix: str) -> list[str]:
     return forms
 
 
+#: Files a single mtime walk will look at before giving up. The measured
+#: worst case on a real machine was ~50k files in a quarter of a second, so
+#: this is a guard against a pathological tree, not a working limit.
+MTIME_WALK_CAP = 200_000
+
+
+def _mtime_activity(
+    cfg: Config, root: Path, since: datetime, act: RepoActivity,
+    streams: list[str] | None, prefix: str,
+) -> RepoActivity:
+    """Activity in a directory that is not a git repository.
+
+    Plenty of real projects are collections rather than codebases -- a
+    research folder, a corpus, a pile of reference material nobody ever ran
+    `git init` on. The git probe cannot see them at all, and reporting that as
+    UNKNOWN is wrong twice over: it is not unknown, and an alarm that fires
+    every night for a directory that is behaving normally is an alarm people
+    stop reading.
+
+    File mtimes are a weaker signal than a commit -- no subject line, no
+    author, and a checkout or a copy resets them -- so the result is marked
+    ``signal="mtime"`` and the report says so.
+    """
+    act.signal = "mtime"
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames if d != ".git" and not cfg.is_excluded_dir(d)
+        ]
+        for name in filenames:
+            if cfg.is_excluded_file(name):
+                continue
+            seen += 1
+            if seen > MTIME_WALK_CAP:
+                act.error = f"directory too large to scan ({MTIME_WALK_CAP:,}+ files)"
+                return act
+            full = Path(dirpath) / name
+            try:
+                rel = full.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if is_excluded_path(cfg, rel):
+                continue
+            m = _mtime(full)
+            if m is None or m <= since:
+                continue
+            if streams and _in_stream(streams, rel, prefix):
+                act.stream_files += 1
+                continue
+            act.uncommitted.append(rel)
+    return act
+
+
 def repo_activity(
     cfg: Config, repo: Path, since: datetime, *, streams: list[str] | None = None,
     repo_prefix: str = "",
@@ -339,8 +397,7 @@ def repo_activity(
         act.error = "repo path does not exist"
         return act
     if not (repo / ".git").exists():
-        act.error = "not a git repository"
-        return act
+        return _mtime_activity(cfg, repo, since, act, streams, repo_prefix)
 
     res = _git(
         repo, "log", "--branches", f"--since={_iso(since)}",
@@ -431,6 +488,26 @@ def resolve_repos(cfg: Config, conn, names: set[str]) -> list[Path]:
                     roots.setdefault(d)
         except OSError:
             continue
+    if roots:
+        return list(roots)
+    # One level down. A project can live inside another project's directory --
+    # a site inside the umbrella repo that publishes it -- and it has no
+    # `repo-doc` rows of its own because the indexer attributes those to the
+    # top-level directory name. Only reached when nothing else resolved.
+    for s in source_dirs:
+        try:
+            parents = list(s.iterdir())
+        except OSError:
+            continue
+        for parent in parents:
+            if not parent.is_dir() or cfg.is_excluded_dir(parent.name):
+                continue
+            try:
+                for d in parent.iterdir():
+                    if d.is_dir() and d.name.lower() in lowered:
+                        roots.setdefault(d)
+            except OSError:
+                continue
     return list(roots)
 
 
