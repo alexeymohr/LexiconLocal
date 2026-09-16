@@ -1018,21 +1018,89 @@ def test_project_for_path_resolves_a_subdirectory_of_the_repo(stale_tree):
         conn.close()
 
 
-def test_record_state_notifies_once_per_project_per_day_on_transition(tmp_path: Path):
-    from lexiconlocal.staleness import STATE_FILE, record_state
+def _stale(project, notes_ts="2026-09-01T00:00:00Z", since="2026-09-10T00:00:00Z", status="stale"):
+    return {"project": project, "status": status, "notes_ts": notes_ts, "stale_since": since}
+
+
+def test_an_alert_waits_until_a_project_has_been_behind_for_a_day():
+    """On a project in daily use the next session usually refreshes the notes
+    within hours. An alert about a gap that closes itself teaches people to
+    ignore the alert."""
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import due_alerts
+
+    now = datetime(2026, 9, 11, 3, 30, tzinfo=timezone.utc)
+    fresh = _stale("forge", since="2026-09-10T20:00:00Z")      # 7.5 hours
+    aged = _stale("harbor", since="2026-09-10T03:00:00Z")       # 24.5 hours
+    current = _stale("kiln", status="current")
+    assert [e["project"] for e in due_alerts([fresh, aged, current], {}, now)] == ["harbor"]
+
+
+def test_a_neglected_project_alerts_once_per_episode_not_every_night(tmp_path: Path):
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import run_alerts
 
     sent: list[str] = []
-    stale = {"project": "forge", "status": "stale", "commits": 2, "sessions": 1}
-    current = {"project": "forge", "status": "current", "commits": 0, "sessions": 0}
     notify = lambda t, m: sent.append(m)  # noqa: E731
+    entries = [_stale("harbor")]
 
-    assert record_state(tmp_path, [stale], today="2026-09-06", notify=notify) == ["forge"]
-    assert record_state(tmp_path, [stale], today="2026-09-06", notify=notify) == []
-    assert len(sent) == 1 and "forge" in sent[0]
-    assert record_state(tmp_path, [current], today="2026-09-07", notify=notify) == []
-    assert record_state(tmp_path, [stale], today="2026-09-07", notify=notify) == ["forge"]
+    for night in (11, 12, 13):
+        run_alerts(tmp_path, entries, now=datetime(2026, 9, night, 3, 30, tzinfo=timezone.utc),
+                   notify=notify)
+    assert len(sent) == 1, "the same neglect must not be re-announced nightly"
+
+    # Someone updates the notes; the project falls behind again: a new episode.
+    again = [_stale("harbor", notes_ts="2026-09-14T00:00:00Z", since="2026-09-15T00:00:00Z")]
+    run_alerts(tmp_path, again, now=datetime(2026, 9, 16, 3, 30, tzinfo=timezone.utc), notify=notify)
     assert len(sent) == 2
-    assert json.loads((tmp_path / STATE_FILE).read_text())["projects"]["forge"]["status"] == "stale"
+
+
+def test_several_due_projects_arrive_as_one_notification(tmp_path: Path):
+    """Closing several sessions at once used to raise one notification each."""
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import run_alerts
+
+    calls: list[tuple[str, str]] = []
+    run_alerts(tmp_path, [_stale("harbor"), _stale("kiln"), _stale("forge")],
+               now=datetime(2026, 9, 12, tzinfo=timezone.utc),
+               notify=lambda t, m: calls.append((t, m)))
+    assert len(calls) == 1
+    assert "3 projects" in calls[0][1] and "harbor" in calls[0][1] and "kiln" in calls[0][1]
+
+
+def test_a_dry_run_neither_notifies_nor_writes(tmp_path: Path):
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import ALERT_STATE_FILE, run_alerts
+
+    sent: list[str] = []
+    due = run_alerts(tmp_path, [_stale("harbor")], now=datetime(2026, 9, 12, tzinfo=timezone.utc),
+                     notify=lambda t, m: sent.append(m), dry_run=True)
+    assert [e["project"] for e in due] == ["harbor"]
+    assert sent == [] and not (tmp_path / ALERT_STATE_FILE).exists()
+
+
+def test_a_project_that_recovers_is_forgotten(tmp_path: Path):
+    """The state file only remembers still-stale projects, so it cannot grow
+    without bound and cannot suppress a future episode by accident."""
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import ALERT_STATE_FILE, run_alerts
+
+    now = datetime(2026, 9, 12, tzinfo=timezone.utc)
+    run_alerts(tmp_path, [_stale("harbor")], now=now, notify=lambda t, m: None)
+    run_alerts(tmp_path, [_stale("harbor", status="current")], now=now, notify=lambda t, m: None)
+    assert json.loads((tmp_path / ALERT_STATE_FILE).read_text())["alerted"] == {}
+
+
+def test_stale_since_is_the_first_activity_after_the_notes(stale_tree):
+    """How long a project has been behind is measured from the first thing that
+    happened after its notes, not the latest."""
+    cfg = stale_tree
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    _commit(forge, {"src/a.py": "a = 1\n"}, "First change", "2026-08-17T09:00:00Z")
+    _commit(forge, {"src/b.py": "b = 1\n"}, "Second change", LATER_TS)
+    e = _entries(cfg)["forge"]
+    assert e.stale_since == "2026-08-17T09:00:00Z"
+    assert e.activity_date == "2026-08-20"
 
 
 def test_mcp_search_flags_a_stale_project_once_per_response(monkeypatch):

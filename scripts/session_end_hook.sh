@@ -110,14 +110,14 @@ fi
     echo "$(ts) hook: lexicon binary not found at $LEXICON_BIN" >> "$LOG"
   fi
 
-  # The "instant" half of staleness detection. A session ending in a distilled
-  # project's repo is, by definition, material newer than its notes; ask about
-  # that one project (a query-time git read, nothing stored in the index) and
-  # record the answer. The CLI notifies only when a project *becomes* stale,
-  # at most once per project per day -- an alarm on every session end gets
-  # ignored. Skipped, not failed, when the payload carried no cwd.
+  # Log where the ending session's project stands. Deliberately *not* a
+  # notification: on a project in daily use the next session usually refreshes
+  # the notes within hours, so an alert here mostly announced gaps that closed
+  # themselves -- and two sessions ending in the same second could both send it.
+  # The nightly job alerts instead, once, for projects still behind a day later.
+  # A query-time git read; nothing stored. Skipped when the payload had no cwd.
   if [ -n "$SESSION_CWD" ] && [ -x "$LEXICON_BIN" ]; then
-    line=$("$LEXICON_BIN" distill --stale --project "$SESSION_CWD" --record 2>&1 | tail -1)
+    line=$("$LEXICON_BIN" distill --stale --project "$SESSION_CWD" --brief 2>&1 | tail -1)
     echo "$(ts) hook: stale notes: ${line:-no output}" >> "$LOG"
   fi
 } </dev/null >/dev/null 2>&1 &

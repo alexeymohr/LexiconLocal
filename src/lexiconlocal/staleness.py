@@ -558,6 +558,9 @@ def project_for_path(cfg: Config, conn, path: Path, candidates: dict[str, set[st
 class SessionSignal:
     started_after: int
     newest: datetime | None
+    #: When the first of that activity happened -- the moment the notes went
+    #: stale, as far as sessions and dated documents can say.
+    earliest: datetime | None
     #: Documents with no session start time (web-chat exports, memory stores)
     #: dated after the notes -- the pre-existing document-date comparison,
     #: kept for the sources git cannot see.
@@ -592,6 +595,7 @@ def sessions_after(conn, names: set[str], since: datetime, *, repo_resolved: boo
     started_after = 0
     newer_docs = 0
     newest: datetime | None = None
+    earliest: datetime | None = None
     for source_type, doc_date, extra_json in rows:
         first = last = None
         if extra_json:
@@ -605,6 +609,7 @@ def sessions_after(conn, names: set[str], since: datetime, *, repo_resolved: boo
                 started_after += 1
                 end = last or first
                 newest = end if newest is None or end > newest else newest
+                earliest = first if earliest is None or first < earliest else earliest
             continue
         if source_type in IN_REPO_SOURCES and repo_resolved:
             continue
@@ -612,56 +617,87 @@ def sessions_after(conn, names: set[str], since: datetime, *, repo_resolved: boo
         if d is not None and d.date() > since.date():
             newer_docs += 1
             newest = d if newest is None or d > newest else newest
-    return SessionSignal(started_after, newest, newer_docs)
+            earliest = d if earliest is None or d < earliest else earliest
+    return SessionSignal(started_after, newest, earliest, newer_docs)
 
 
 # --------------------------------------------------------------------------
 # recording the hook's view, and notifying on transition
 # --------------------------------------------------------------------------
 
-STATE_FILE = "stale-notes.json"
+#: Hours a project must have been behind its notes before the nightly job
+#: interrupts anyone about it. Status is instant everywhere else -- the search
+#: banner, HOME.md, the report. Only the notification waits, because on a
+#: project in daily use the next session usually refreshes the notes within
+#: hours, and an alert about a gap that closes itself teaches people to
+#: ignore the alert.
+STALE_ALERT_AFTER_HOURS = 24
+
+ALERT_STATE_FILE = "stale-alerts.json"
 
 
-def record_state(
-    state_dir: Path,
-    entries: Iterable[dict],
-    *,
-    today: str,
-    notify=None,
-) -> list[str]:
-    """Merge *entries* into `<state_dir>/stale-notes.json`; notify on
-    current->stale, at most once per project per day.
+def due_alerts(
+    entries: Iterable[dict], alerted: dict[str, str], now: datetime,
+    after_hours: float = STALE_ALERT_AFTER_HOURS,
+) -> list[dict]:
+    """The stale entries worth interrupting someone about.
 
-    The file is a cache of a query-time answer and lives under `index/`, so it
-    is as disposable as the index: delete it and the next session end rebuilds
-    it. A first observation counts as a transition -- the hook has never seen
-    the project before, and "your notes are behind" is news the first time.
+    A project qualifies when it has been behind its notes for at least
+    *after_hours*, measured from the first activity after the notes, and it
+    has not already been alerted in this episode. An episode is identified by
+    the notes' own timestamp: once someone updates the notes and the project
+    falls behind again, that is a new episode and may alert again. A project
+    that simply stays neglected alerts once, not every night.
     """
-    state_dir.mkdir(parents=True, exist_ok=True)
-    path = state_dir / STATE_FILE
-    try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        state = {}
-    projects = state.get("projects") if isinstance(state.get("projects"), dict) else {}
-    transitions: list[str] = []
+    due = []
     for e in entries:
-        name = e["project"]
-        prev = projects.get(name) or {}
-        became_stale = e.get("status") == "stale" and prev.get("status") != "stale"
-        record = {**e, "seen": today, "notified": prev.get("notified")}
-        if became_stale and prev.get("notified") != today:
-            record["notified"] = today
-            transitions.append(name)
-            if notify is not None:
-                notify(
-                    "Lexicon: notes behind",
-                    f"{name}: {e.get('commits', 0)} commit(s), {e.get('sessions', 0)} "
-                    f"session(s) since the notes. Run an update pass.",
-                )
-        projects[name] = record
-    state = {"updated": today, "projects": projects}
+        if e.get("status") != "stale":
+            continue
+        since = parse_ts(e.get("stale_since"))
+        if since is None or (now - since).total_seconds() < after_hours * 3600:
+            continue
+        if alerted.get(e["project"]) == e.get("notes_ts"):
+            continue
+        due.append(e)
+    return due
+
+
+def alert_message(due: list[dict]) -> str:
+    if len(due) == 1:
+        e = due[0]
+        since = (e.get("stale_since") or "")[:10]
+        return f"{e['project']} has been behind its notes since {since}. Run an update pass."
+    names = ", ".join(e["project"] for e in due)
+    return f"{len(due)} projects behind their notes for over a day: {names}."
+
+
+def run_alerts(
+    state_dir: Path, entries: list[dict], *, now: datetime, notify=None,
+    dry_run: bool = False, after_hours: float = STALE_ALERT_AFTER_HOURS,
+) -> list[dict]:
+    """Send at most one notification for every due project, and remember it.
+
+    Called once a night by a single job, so there is exactly one writer: two
+    sessions ending in the same second can no longer both decide to alert.
+    The state file only records which episode each still-stale project was
+    alerted for; it is as disposable as the index, and deleting it costs at
+    most one repeated notification.
+    """
+    path = state_dir / ALERT_STATE_FILE
+    try:
+        alerted = json.loads(path.read_text(encoding="utf-8")).get("alerted") or {}
+    except (OSError, ValueError, AttributeError):
+        alerted = {}
+    due = due_alerts(entries, alerted, now, after_hours)
+    if dry_run:
+        return due
+    if due and notify is not None:
+        notify("Lexicon: notes behind", alert_message(due))
+    still_stale = {e["project"]: e.get("notes_ts") for e in entries if e.get("status") == "stale"}
+    kept = {p: ts for p, ts in alerted.items() if still_stale.get(p) == ts}
+    kept.update({e["project"]: e.get("notes_ts") for e in due})
+    state_dir.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.write_text(json.dumps({"alerted": kept}, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
-    return transitions
+    return due

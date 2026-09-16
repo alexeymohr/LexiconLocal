@@ -270,6 +270,9 @@ class StaleEntry:
     reason: str | None = None
     #: Content-stream files seen since the notes: reported, never counted.
     stream_files: int = 0
+    #: When the notes went stale: the first activity after them. The nightly
+    #: alert measures how long a project has been behind from here.
+    stale_since: str | None = None
     #: Which probe answered: ``git``, ``mtime`` (a plain directory), or
     #: ``documents`` (a project declared to have no repo at all).
     activity_signal: str = "git"
@@ -292,6 +295,7 @@ class StaleEntry:
             "reason": self.reason,
             "stream_files": self.stream_files,
             "activity_signal": self.activity_signal,
+            "stale_since": self.stale_since,
         }
 
     def summary(self) -> str:
@@ -413,6 +417,13 @@ def stale_notes(
             if sig.newest is not None and (latest is None or sig.newest > latest):
                 latest = sig.newest
 
+            firsts = [c.ts for a in probed for c in a.commits]
+            firsts += [m for a in probed for p in a.uncommitted
+                       if (m := S._mtime(a.repo / p)) is not None]
+            if sig.earliest is not None:
+                firsts.append(sig.earliest)
+            stale_since = S._iso(min(firsts)) if firsts else None
+
             happened = commits + uncommitted + sig.started_after + sig.newer_docs
             gap = max(0, (latest - since).days) if latest is not None else 0
             reason = None
@@ -437,6 +448,7 @@ def stale_notes(
                      "subject": newest_commit.subject} if newest_commit else None),
                 repos=[str(a.repo) for a in probed], reason=reason,
                 stream_files=stream_files, activity_signal=activity_signal,
+                stale_since=stale_since,
             ))
     finally:
         conn.close()

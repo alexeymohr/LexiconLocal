@@ -300,8 +300,10 @@ def _cmd_distill_stale(args: argparse.Namespace, cfg) -> int:
     misleading case, because a stale note reads as authoritative.
 
     `--project` takes a name or a path: the SessionEnd hook only knows the
-    ending session's working directory. `--record` writes the answer to
-    `index/state/` and raises a notification when a project *becomes* stale.
+    ending session's working directory. `--brief` prints one line per project
+    and nothing else, which is what the hook logs. `--alert` is the nightly
+    job's: one notification for every project that has been behind its notes
+    for more than a day and has not already been alerted in this episode.
     """
     from datetime import date
 
@@ -314,7 +316,7 @@ def _cmd_distill_stale(args: argparse.Namespace, cfg) -> int:
         stale_candidates,
         stale_notes,
     )
-    from .staleness import project_for_path, record_state
+    from .staleness import project_for_path, run_alerts
 
     project = args.project
     if project and ("/" in project or Path(project).exists()):
@@ -332,15 +334,24 @@ def _cmd_distill_stale(args: argparse.Namespace, cfg) -> int:
     entries = stale_notes(cfg, limit=args.limit, project=project,
                           include_current=bool(project))
 
-    if args.record:
-        today = date.today().isoformat()
-        transitions = record_state(cfg.index_dir / "state", [e.as_dict() for e in entries],
-                                   today=today, notify=notify)
+    if args.alert:
+        from datetime import datetime, timezone
+        due = run_alerts(
+            cfg.index_dir / "state", [e.as_dict() for e in entries],
+            now=datetime.now(timezone.utc), notify=notify, dry_run=args.dry_run,
+        )
+        verb = "would alert" if args.dry_run else "alerted"
+        if due:
+            print(f"stale-notes alert: {verb} for {', '.join(e['project'] for e in due)}")
+        else:
+            print("stale-notes alert: nothing due")
+        return 0
+
+    if args.brief:
         for e in entries:
-            flag = " -- became stale, notified" if e.project in transitions else ""
-            print(f"{e.project}: {e.status} ({e.summary()}){flag}")
+            print(f"{e.project}: {e.status} ({e.summary()})")
         if not entries:
-            print(f"{project or 'sweep'}: nothing to record")
+            print(f"{project or 'sweep'}: nothing to report")
         return 0
 
     if args.json:
@@ -500,9 +511,14 @@ def main(argv: list[str] | None = None) -> int:
     p_distill.add_argument("--limit", type=int, default=None)
     p_distill.add_argument("--project", help=(
         "target one project: a name, or with --stale also a path inside its repo"))
-    p_distill.add_argument("--record", action="store_true", help=(
-        "with --stale: write the answer to index/state/ and notify when a project "
-        "becomes stale (what the SessionEnd hook runs)"))
+    p_distill.add_argument("--brief", action="store_true", help=(
+        "with --stale: one line per project and nothing written (what the "
+        "SessionEnd hook logs)"))
+    p_distill.add_argument("--alert", action="store_true", help=(
+        "with --stale: one notification for projects behind their notes for more "
+        "than a day, once per episode (what the nightly job runs)"))
+    p_distill.add_argument("--dry-run", action="store_true", help=(
+        "with --alert: report what would be sent without notifying or writing state"))
     p_distill.add_argument("--suggest", action="store_true",
                            help="print the DESIGN §7 distillation prompt, pre-filled")
     p_distill.add_argument("--json", action="store_true")

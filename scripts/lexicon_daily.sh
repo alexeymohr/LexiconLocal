@@ -244,6 +244,14 @@ else
   else
     say "stale notes: none"
   fi
+
+  # The one place stale notes interrupt anyone: a single notification for the
+  # projects that have been behind for over a day and were not already alerted
+  # in this episode. Projects whose own sessions keep their notes current never
+  # reach it. Never changes the verdict.
+  ALERT_ARGS="--stale --alert"
+  [ "$DRY_RUN" = "1" ] && ALERT_ARGS="$ALERT_ARGS --dry-run"
+  say "$("$LEXICON_BIN" distill $ALERT_ARGS 2>&1 | tail -1)"
 fi
 
 # ---------------------------------------------------------------------------

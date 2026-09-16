@@ -1,6 +1,27 @@
 # Changelog
 
-## 0.3.4
+## Unreleased
+
+### Changed — stale-notes notifications are nightly, batched, and once per episode
+
+- **The SessionEnd hook no longer notifies.** It notified whenever a project
+  went from current to stale. Measured over ten days, every such alert was
+  accurate, and most were not actionable: on a project in daily use, the next
+  session refreshes the notes as it ends, so the alert described a gap that
+  closed itself within hours and then came back with the next change. Two
+  sessions ending in the same second could also both decide to alert, and
+  closing several sessions at once produced one notification per project.
+- **The nightly job sends at most one notification**, listing projects that
+  have been behind their notes for more than a day (measured from the first
+  activity after the notes) and were not already alerted in this episode. An
+  episode ends when the notes are updated, so a neglected project is announced
+  once rather than nightly. `--stale --alert [--dry-run]` is that path.
+- Staleness *status* is unchanged and still immediate: the search banner,
+  HOME.md and the report show it the moment it is true. Only the interruption
+  waits.
+- `--stale --record` is replaced by `--stale --brief` (one line per project,
+  nothing written); each stale entry now carries `stale_since`.
+
 
 A scoped search now reads only the project it was asked about, and the
 supervision check stopped raising UNKNOWN for projects it could in fact
