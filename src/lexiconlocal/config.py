@@ -54,6 +54,16 @@ def glob_match(pattern: str, rel_path: str) -> bool:
     return glob_to_regex(pattern).match(rel_path.replace("\\", "/")) is not None
 
 
+#: Where live transcripts are written by the tools that produce them, paired
+#: with where the archive keeps them. Overridable per deployment through
+#: `capture_sources` in `config.yaml`; an explicit empty list disables the
+#: check entirely.
+DEFAULT_CAPTURE_SOURCES: list = [
+    ("codex", "~/.codex/sessions", "archive/codex/sessions"),
+    ("claude-code", "~/.claude/projects", "archive/claude-code"),
+]
+
+
 @dataclass
 class SourceRoot:
     path: Path
@@ -76,6 +86,12 @@ class Config:
     #: rather than config: a generated edition, an export whose records are
     #: the project's output. Nothing else with a .json suffix is indexed.
     json_documents: list[str] = field(default_factory=list)
+    #: Live transcript trees to compare against the archive, as
+    #: ``(name, live path, archive path relative to lexicon_root)``. Empty
+    #: means "probe nothing", which is what a test fixture wants: the default
+    #: list points at the operator's real home, and a report built against a
+    #: temporary root has no business reading it.
+    capture_sources: list = field(default_factory=list)
     #: Notes-dir names (lowered) whose project has no repository anywhere and
     #: never will -- an installed application being documented, a body of work
     #: that lives only as notes. Declared so the staleness check reports them
@@ -173,6 +189,11 @@ def load_config(path: Path | None = None) -> Config:
         exclude_dirs=list(raw.get("exclude_dirs") or []),
         exclude_files=list(raw.get("exclude_files") or []),
         json_documents=[str(g) for g in (raw.get("json_documents") or [])],
+        capture_sources=[
+            (str(e.get("name") or ""), str(e.get("live") or ""), str(e.get("archive") or ""))
+            for e in (raw.get("capture_sources") or [])
+            if e.get("name") and e.get("live") and e.get("archive")
+        ] if raw.get("capture_sources") is not None else list(DEFAULT_CAPTURE_SOURCES),
         no_repo={
             str(n).strip().lower()
             for n in ((raw.get("staleness") or {}).get("no_repo") or [])

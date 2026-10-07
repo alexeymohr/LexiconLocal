@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import db as dbmod
 from .chunk import KIND_PROSE, KIND_TOOL_EVENT
-from .config import Config
+from .config import DEFAULT_CAPTURE_SOURCES, Config
 from .indexer import SOURCE_KEYS
 
 #: Sources that cannot work yet because the data has not arrived.
@@ -137,15 +137,19 @@ def health(cfg: Config) -> dict:
 #: Where transcripts live before they are archived. Codex reaches the archive
 #: only through the nightly rsync; Claude Code also has the SessionEnd hook,
 #: which is why the two lag very differently and why both are shown.
-LIVE_CAPTURE_SOURCES: list[tuple[str, str, str]] = [
-    ("codex", "~/.codex/sessions", "archive/codex/sessions"),
-    ("claude-code", "~/.claude/projects", "archive/claude-code"),
-]
+#: Kept as the module-level default so existing callers and docs still have a
+#: name to refer to; the live list comes from the config (`capture_sources`).
+LIVE_CAPTURE_SOURCES: list[tuple[str, str, str]] = list(DEFAULT_CAPTURE_SOURCES)
 
 #: The daily job runs at 03:30, so a full cycle of accumulation is normal and
 #: must not raise an alarm. Past 26 hours it is not accumulation any more --
 #: capture has stopped, which is what happened on 2026-08-19 and went unseen.
 CAPTURE_LAG_ALARM_HOURS = 26.0
+
+#: Bytes of a live transcript that may be missing from its archived copy before
+#: the file counts as uncaptured. Zero: transcripts only ever grow, so a copy
+#: holding every byte has captured everything, and one byte short has not.
+CAPTURE_SIZE_SLACK_BYTES = 0
 
 
 def _newest_mtime(root: Path, pattern: str = "*.jsonl") -> float | None:
@@ -162,17 +166,71 @@ def _newest_mtime(root: Path, pattern: str = "*.jsonl") -> float | None:
     return newest
 
 
+def _oldest_pending(
+    live_root: Path, arch_root: Path, pattern: str = "*.jsonl"
+) -> tuple[float | None, int]:
+    """The mtime of the oldest live transcript the archive has not captured,
+    and how many are waiting.
+
+    Capture is judged on **bytes, not timestamps**. A transcript only ever
+    grows, so an archived copy at least as large as its live original holds
+    everything written so far; a shorter one is genuinely behind, whatever the
+    clocks say.
+
+    Timestamps cannot carry this. rsync stores mtimes to the second, so a
+    faithful copy already trails its original by a fraction of one, and on this
+    machine bulk sweeps have twice rewritten mtimes across whole trees without
+    touching a byte -- the reason the indexer distrusts mtime too. Judging
+    capture by mtime reported seventeen fully archived sessions as lost and
+    would have raised an alarm every night until someone stopped reading it.
+
+    Files only the archive has are ignored: it is append-only and deliberately
+    outlives what the tools rotate away.
+    """
+    oldest: float | None = None
+    pending = 0
+    for f in live_root.rglob(pattern):
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        try:
+            arch_size = (arch_root / f.relative_to(live_root)).stat().st_size
+        except (OSError, ValueError):
+            arch_size = -1
+        if arch_size + CAPTURE_SIZE_SLACK_BYTES >= st.st_size:
+            continue
+        pending += 1
+        if oldest is None or st.st_mtime < oldest:
+            oldest = st.st_mtime
+    return oldest, pending
+
+
 def capture_freshness(
-    cfg: Config, sources: list[tuple[str, str, str]] | None = None
+    cfg: Config, sources: list[tuple[str, str, str]] | None = None,
+    now: float | None = None,
 ) -> list[dict]:
     """How far behind the archive is, per live transcript source.
 
-    rsync preserves mtimes, so the newest archived mtime is literally the newest
-    live mtime as of the last sync -- the difference between the two is the
-    capture lag, with no clock arithmetic to get wrong.
+    The lag is **how long the oldest uncaptured session has been waiting**, not
+    the distance between the newest live file and the newest archived one.
+    Those look identical while a source is used every day and diverge sharply
+    the moment it goes quiet: leave Codex alone for a day and the newest
+    archived file stays where it is, so when work resumes the difference
+    measures the idle gap rather than any failure to capture. That read cost a
+    false CAPTURE STALLED on 2026-10-06, with every session correctly archived.
+
+    An alarm nobody can trust is the thing this check exists to prevent, so it
+    now answers the question it is actually asked: is anything waiting, and
+    since when.
     """
     out: list[dict] = []
-    for name, live_str, archive_rel in (sources or LIVE_CAPTURE_SOURCES):
+    now = time.time() if now is None else now
+    if sources is None:
+        sources = getattr(cfg, "capture_sources", None)
+        if sources is None:
+            sources = LIVE_CAPTURE_SOURCES
+    for name, live_str, archive_rel in sources:
         live_root = Path(live_str).expanduser()
         arch_root = cfg.lexicon_root / archive_rel
         live = _newest_mtime(live_root)
@@ -185,12 +243,14 @@ def capture_freshness(
             out.append({"source": name, "state": "NEVER ARCHIVED",
                         "live_root": str(live_root), "lag_hours": None})
             continue
-        lag = max(0.0, (live - arch) / 3600.0)
+        oldest, pending = _oldest_pending(live_root, arch_root)
+        lag = 0.0 if oldest is None else max(0.0, (now - oldest) / 3600.0)
         out.append({
             "source": name,
             "state": "stalled" if lag > CAPTURE_LAG_ALARM_HOURS else "ok",
             "live_root": str(live_root),
             "lag_hours": lag,
+            "pending": pending,
             "newest_live": time.strftime("%Y-%m-%d %H:%M", time.localtime(live)),
             "newest_archived": time.strftime("%Y-%m-%d %H:%M", time.localtime(arch)),
         })
@@ -386,15 +446,16 @@ def build_report(cfg: Config) -> Report:
             if f["state"] == "NEVER ARCHIVED":
                 exit_code = max(exit_code, 1)
             continue
+        pending = f.get("pending", 0)
+        waiting = (f"{pending} session(s) waiting, oldest {f['lag_hours']:.1f}h"
+                   if pending else "nothing waiting")
         line = (f"  {f['source']:<14} newest live {f['newest_live']} | "
-                f"newest archived {f['newest_archived']} | lag {f['lag_hours']:.1f}h")
+                f"newest archived {f['newest_archived']} | {waiting}")
+        out.append(line)
         if f["state"] == "stalled":
-            out.append(line)
-            out.append(f"  {'':<14} CAPTURE STALLED -- nothing has been archived for "
-                       f"{f['lag_hours']:.0f}h. Check `lexicon agents`.")
+            out.append(f"  {'':<14} CAPTURE STALLED -- {pending} session(s) uncaptured, the "
+                       f"oldest waiting {f['lag_hours']:.0f}h. Check `lexicon agents`.")
             exit_code = max(exit_code, 1)
-        else:
-            out.append(line)
 
     # ---- stale notes -------------------------------------------------------
     # Capture can be current to the hour while the curated layer -- the one an

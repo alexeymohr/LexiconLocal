@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Fixed — the capture-stall alarm measured the wrong thing
+
+- **Capture lag is now how long the oldest uncaptured transcript has been
+  waiting**, judged on bytes. It was the distance between the newest live file
+  and the newest archived one, which is the same number while a source is used
+  every day and diverges the moment it goes quiet: leave one agent unused for a
+  day and the newest archived file stays put, so when work resumes the gap
+  measures idleness. That raised a false CAPTURE STALLED with every session
+  correctly archived.
+- **Bytes, not timestamps.** Transcripts only grow, so an archived copy at
+  least as large as its original holds everything written. Timestamps cannot
+  carry this: rsync stores mtimes to the second, so a faithful copy already
+  trails its original by a fraction of one, and bulk sweeps on a developer
+  machine rewrite mtimes across whole trees without touching a byte — the same
+  reason the indexer distrusts mtime. A timestamp-based version of this check
+  reported seventeen fully archived sessions as lost.
+- The report now says what is waiting ("N session(s) waiting, oldest Xh")
+  rather than implying nothing has been archived at all.
+
+### Fixed — a report built against a temporary root probed the real home
+
+- **`capture_sources` is configuration**, defaulting to the previous hardcoded
+  pair. The live transcript trees were module constants pointing at the
+  operator's home, so a report built against any other root compared that home
+  against an unrelated archive. Fixtures declare an empty list and probe
+  nothing.
+
+
 ### Changed — stale-notes notifications are nightly, batched, and once per episode
 
 - **The SessionEnd hook no longer notifies.** It notified whenever a project

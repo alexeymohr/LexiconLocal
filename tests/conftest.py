@@ -31,6 +31,8 @@ exclude_files:
   - ".DS_Store"
 never_index:
   - {root}/private
+# A fixture must not probe the operator's real home for live transcripts.
+capture_sources: []
 """
 
 

@@ -263,22 +263,42 @@ def test_codex_survives_unrelated_syntax_errors(tmp_path: Path):
 # Capture freshness (D2 item 5)
 # ---------------------------------------------------------------------------
 
-def test_capture_freshness_flags_a_stalled_source(lexicon_tree: Path, tmp_path: Path):
-    from lexiconlocal.config import load_config
-    from lexiconlocal.report import CAPTURE_LAG_ALARM_HOURS, capture_freshness
-
-    cfg = load_config(lexicon_tree / "config.yaml")
+def _capture_probe(cfg, tmp_path):
     live = tmp_path / "live"
     arch = cfg.lexicon_root / "archive" / "probe"
     for d in (live, arch):
         d.mkdir(parents=True, exist_ok=True)
-    (arch / "old.jsonl").write_text("{}")
-    (live / "new.jsonl").write_text("{}")
-    now = os.path.getmtime(live / "new.jsonl")
-    os.utime(arch / "old.jsonl", (now - 3600 * 48, now - 3600 * 48))
+    return live, arch
+
+
+def _place(live, arch, name, age_hours, *, archived=True, now=None,
+           body="{}", archived_body=None):
+    """A session written *age_hours* ago, mirrored into the archive as rsync
+    would: same relative name, same bytes."""
+    import time as _t
+    now = _t.time() if now is None else now
+    t = now - age_hours * 3600
+    (live / name).parent.mkdir(parents=True, exist_ok=True)
+    (live / name).write_text(body)
+    os.utime(live / name, (t, t))
+    if archived:
+        (arch / name).parent.mkdir(parents=True, exist_ok=True)
+        (arch / name).write_text(body if archived_body is None else archived_body)
+        os.utime(arch / name, (t, t))
+
+
+def test_capture_freshness_flags_a_genuinely_uncaptured_session(lexicon_tree: Path, tmp_path: Path):
+    from lexiconlocal.config import load_config
+    from lexiconlocal.report import CAPTURE_LAG_ALARM_HOURS, capture_freshness
+
+    cfg = load_config(lexicon_tree / "config.yaml")
+    live, arch = _capture_probe(cfg, tmp_path)
+    _place(live, arch, "captured.jsonl", 60)
+    _place(live, arch, "missed.jsonl", 48, archived=False)
 
     [f] = capture_freshness(cfg, [("probe", str(live), "archive/probe")])
     assert f["state"] == "stalled"
+    assert f["pending"] == 1
     assert f["lag_hours"] > CAPTURE_LAG_ALARM_HOURS
 
 
@@ -288,17 +308,91 @@ def test_capture_freshness_tolerates_a_normal_daily_cycle(lexicon_tree: Path, tm
     from lexiconlocal.report import capture_freshness
 
     cfg = load_config(lexicon_tree / "config.yaml")
-    live = tmp_path / "live"
-    arch = cfg.lexicon_root / "archive" / "probe"
-    for d in (live, arch):
-        d.mkdir(parents=True, exist_ok=True)
-    (arch / "old.jsonl").write_text("{}")
-    (live / "new.jsonl").write_text("{}")
-    now = os.path.getmtime(live / "new.jsonl")
-    os.utime(arch / "old.jsonl", (now - 3600 * 20, now - 3600 * 20))
+    live, arch = _capture_probe(cfg, tmp_path)
+    _place(live, arch, "old.jsonl", 60)
+    _place(live, arch, "today.jsonl", 20, archived=False)
 
     [f] = capture_freshness(cfg, [("probe", str(live), "archive/probe")])
-    assert f["state"] == "ok"
+    assert f["state"] == "ok" and f["pending"] == 1
+
+
+def test_an_idle_source_is_not_a_stalled_one(lexicon_tree: Path, tmp_path: Path):
+    """The defect this check had on 2026-10-06. Nothing was written for two
+    days, so the newest archived file stayed where it was; when work resumed,
+    comparing newest-live against newest-archived read the idle gap as a
+    capture failure while every session was in fact archived."""
+    from lexiconlocal.config import load_config
+    from lexiconlocal.report import capture_freshness
+
+    cfg = load_config(lexicon_tree / "config.yaml")
+    live, arch = _capture_probe(cfg, tmp_path)
+    _place(live, arch, "before-the-quiet-spell.jsonl", 47)   # archived, two days old
+    _place(live, arch, "just-now.jsonl", 0.5)                # archived, minutes old
+
+    [f] = capture_freshness(cfg, [("probe", str(live), "archive/probe")])
+    assert f["state"] == "ok", "everything is captured; the gap is idleness, not lag"
+    assert f["pending"] == 0 and f["lag_hours"] == 0.0
+
+
+def test_a_live_file_that_grew_since_the_sync_is_still_pending(lexicon_tree: Path, tmp_path: Path):
+    """A transcript is still being written while its session runs, so an
+    archived copy holding fewer bytes has not captured all of it."""
+    from lexiconlocal.config import load_config
+    from lexiconlocal.report import capture_freshness
+
+    cfg = load_config(lexicon_tree / "config.yaml")
+    live, arch = _capture_probe(cfg, tmp_path)
+    _place(live, arch, "growing.jsonl", 40,
+           body='{"a":1}\n{"b":2}\n{"c":3}\n', archived_body='{"a":1}\n')
+
+    [f] = capture_freshness(cfg, [("probe", str(live), "archive/probe")])
+    assert f["pending"] == 1 and f["state"] == "stalled"
+
+
+def test_an_empty_archived_copy_is_uncaptured(lexicon_tree: Path, tmp_path: Path):
+    """A zero-byte copy of a real session is the worst case: the path exists,
+    so every check keyed on presence says captured, and nothing is there."""
+    from lexiconlocal.config import load_config
+    from lexiconlocal.report import capture_freshness
+
+    cfg = load_config(lexicon_tree / "config.yaml")
+    live, arch = _capture_probe(cfg, tmp_path)
+    _place(live, arch, "hollow.jsonl", 40, body='{"real":"content"}\n', archived_body="")
+
+    [f] = capture_freshness(cfg, [("probe", str(live), "archive/probe")])
+    assert f["pending"] == 1 and f["state"] == "stalled"
+
+
+def test_a_bumped_mtime_with_identical_bytes_is_not_a_pending_file(lexicon_tree: Path, tmp_path: Path):
+    """Twice now a bulk sweep has rewritten mtimes across whole trees without
+    touching a byte. Seventeen fully archived sessions were reported lost."""
+    import time as _t
+    from lexiconlocal.config import load_config
+    from lexiconlocal.report import capture_freshness
+
+    cfg = load_config(lexicon_tree / "config.yaml")
+    live, arch = _capture_probe(cfg, tmp_path)
+    _place(live, arch, "swept.jsonl", 100, body='{"same":"bytes"}\n')
+    now = _t.time()
+    os.utime(live / "swept.jsonl", (now, now))   # the sweep: mtime moves, content does not
+
+    [f] = capture_freshness(cfg, [("probe", str(live), "archive/probe")])
+    assert f["pending"] == 0 and f["state"] == "ok"
+
+
+def test_archive_only_files_are_ignored(lexicon_tree: Path, tmp_path: Path):
+    """The archive is append-only and outlives what the tools rotate away, so
+    holding more than the live tree is correct, not a discrepancy."""
+    from lexiconlocal.config import load_config
+    from lexiconlocal.report import capture_freshness
+
+    cfg = load_config(lexicon_tree / "config.yaml")
+    live, arch = _capture_probe(cfg, tmp_path)
+    _place(live, arch, "current.jsonl", 5)
+    (arch / "rotated-away.jsonl").write_text("{}")
+
+    [f] = capture_freshness(cfg, [("probe", str(live), "archive/probe")])
+    assert f["state"] == "ok" and f["pending"] == 0
 
 
 def test_capture_freshness_reports_a_never_archived_source(lexicon_tree: Path, tmp_path: Path):
