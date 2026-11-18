@@ -251,7 +251,14 @@ else
   # reach it. Never changes the verdict.
   ALERT_ARGS="--stale --alert"
   [ "$DRY_RUN" = "1" ] && ALERT_ARGS="$ALERT_ARGS --dry-run"
-  say "$("$LEXICON_BIN" distill $ALERT_ARGS 2>&1 | tail -1)"
+  # Capture the status, not just the last line: piping straight into `say`
+  # discarded it, so a crash in the alert step logged one traceback line and
+  # was never raised as a problem.
+  if ALERT_OUT=$("$LEXICON_BIN" distill $ALERT_ARGS 2>&1); then
+    say "$(printf '%s' "$ALERT_OUT" | tail -1)"
+  else
+    problem "stale-notes alert step failed: $(printf '%s' "$ALERT_OUT" | tail -1)"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

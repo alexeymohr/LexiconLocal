@@ -39,7 +39,7 @@ Exit 2 on any failure. The daily job continues past a preflight failure (parsing
 
 - `IMPORTER ERRORS` — a parser failed on a file. The file list is above the verdict. A parser that skips a file must record it; this is that record.
 - `DEGRADED` — parsing is fine but prose chunks are unembedded. The embedder was down during the run. `lexicon preflight`, then `lexicon index` to resume.
-- `CAPTURE STALLED` — the newest live transcript is more than 26 hours newer than the newest archived one. The capture path has stopped. `lexicon agents` says which job.
+- `CAPTURE STALLED` — a live transcript has been waiting more than 26 hours for the archive to catch up. The capture path has stopped. `lexicon agents` says which job. The count beside it is how many sessions are waiting, and the age is the oldest one's.
 - `NEVER ARCHIVED` — a configured live source has never been synced at all.
 
 **`lexicon agents` shows FAIL.** Three distinct causes, reported distinctly:
@@ -56,7 +56,7 @@ A detection record is appended to `index/state/agent-detections.jsonl` each time
 
 ## Capture freshness
 
-`lexicon report` compares the newest file under each live transcript source (`~/.claude/projects`, `~/.codex/sessions`) with the newest under its archive directory. `rsync` preserves mtimes, so the difference is literally the capture lag with no clock arithmetic. A full daily cycle of accumulation is normal; past 26 hours it is not accumulation, it is a stall.
+`lexicon report` asks, per live transcript source (configured as `capture_sources`; `~/.claude/projects` and `~/.codex/sessions` by default), **how long the oldest uncaptured session has been waiting**. Capture is judged on bytes: a transcript only grows, so an archived copy at least as large as its original holds everything written so far. Timestamps cannot carry this — `rsync` stores mtimes to the second, so a faithful copy already trails its original by a fraction of one, and a bulk sweep can rewrite mtimes across a whole tree without changing a byte, which is why the indexer distrusts mtime too. An earlier version compared the newest live file against the newest archived one; that reads the same while a source is used daily and measures idleness the moment it goes quiet, so a weekend away raised a false CAPTURE STALLED with everything correctly archived.
 
 ## Stale notes: the three states
 

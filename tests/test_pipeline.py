@@ -336,6 +336,58 @@ def test_read_returns_chunk_with_context(indexed):
 # Report
 # --------------------------------------------------------------------------
 
+def test_the_capture_section_cannot_suppress_the_embedding_verdict(indexed, tmp_path):
+    """The verdict must see unembedded chunks even when capture is caught up.
+
+    A loop variable in the capture-freshness section was named `pending`, the
+    same name holding the unembedded prose-chunk count the verdict is computed
+    from, and rendering capture rebound it to that source's waiting count. Just
+    after the nightly sync that count is zero -- so the real count was
+    overwritten with zero and the DEGRADED branch became unreachable. The check
+    was dead in the nightly for six weeks while the log said HEALTHY.
+
+    The capture source here must be *fully captured*: a source with sessions
+    waiting would leave a non-zero value behind and hide the defect, which is
+    exactly how the first version of this test passed against the bug.
+    """
+    import sqlite3
+
+    from lexiconlocal.config import load_config
+
+    cfg, _ = indexed
+    Indexer(cfg, FakeEmbedder(), verbose=False).run(full=False, batch_size=8)
+
+    live = tmp_path / "live"
+    arch = cfg.lexicon_root / "archive" / "probe"
+    for d in (live, arch):
+        d.mkdir(parents=True, exist_ok=True)
+    (live / "done.jsonl").write_text('{"a":1}\n')
+    (arch / "done.jsonl").write_text('{"a":1}\n')     # same bytes: nothing waiting
+
+    cfg.path.write_text(
+        cfg.path.read_text(encoding="utf-8").replace(
+            "capture_sources: []",
+            f'capture_sources:\n  - name: probe\n    live: {live}\n    archive: archive/probe\n',
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg.path)
+    assert cfg.capture_sources, "precondition: the capture loop must actually run"
+
+    conn = sqlite3.connect(cfg.db_path)
+    try:
+        cid = conn.execute("SELECT id FROM chunks WHERE kind='prose' LIMIT 1").fetchone()[0]
+        conn.execute("UPDATE chunks SET embedded=0 WHERE id=?", (cid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    text = "\n".join(build_report(cfg).lines)
+    assert "nothing waiting" in text, "precondition: the source must be fully captured"
+    assert "VERDICT: DEGRADED" in text, text[-700:]
+    assert "1 prose chunk(s) are unembedded" in text
+
+
 def test_report_distinguishes_nothing_new_from_broken(indexed):
     cfg, _ = indexed
     Indexer(cfg, FakeEmbedder(), verbose=False).run(full=False, batch_size=8)

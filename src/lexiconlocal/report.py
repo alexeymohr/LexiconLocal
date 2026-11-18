@@ -181,7 +181,7 @@ def _oldest_pending(
     faithful copy already trails its original by a fraction of one, and on this
     machine bulk sweeps have twice rewritten mtimes across whole trees without
     touching a byte -- the reason the indexer distrusts mtime too. Judging
-    capture by mtime reported seventeen fully archived sessions as lost and
+    capture by mtime reported a tree's worth of fully archived sessions as lost and
     would have raised an alarm every night until someone stopped reading it.
 
     Files only the archive has are ignored: it is append-only and deliberately
@@ -446,14 +446,17 @@ def build_report(cfg: Config) -> Report:
             if f["state"] == "NEVER ARCHIVED":
                 exit_code = max(exit_code, 1)
             continue
-        pending = f.get("pending", 0)
-        waiting = (f"{pending} session(s) waiting, oldest {f['lag_hours']:.1f}h"
-                   if pending else "nothing waiting")
+        # NB: not `pending` -- that name holds the unembedded prose-chunk count
+        # the verdict below depends on, and rebinding it here silently disabled
+        # the DEGRADED check for six weeks. See the regression test.
+        waiting_sessions = f.get("pending", 0)
+        waiting = (f"{waiting_sessions} session(s) waiting, oldest {f['lag_hours']:.1f}h"
+                   if waiting_sessions else "nothing waiting")
         line = (f"  {f['source']:<14} newest live {f['newest_live']} | "
                 f"newest archived {f['newest_archived']} | {waiting}")
         out.append(line)
         if f["state"] == "stalled":
-            out.append(f"  {'':<14} CAPTURE STALLED -- {pending} session(s) uncaptured, the "
+            out.append(f"  {'':<14} CAPTURE STALLED -- {waiting_sessions} session(s) uncaptured, the "
                        f"oldest waiting {f['lag_hours']:.0f}h. Check `lexicon agents`.")
             exit_code = max(exit_code, 1)
 

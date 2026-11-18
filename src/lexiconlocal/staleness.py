@@ -656,7 +656,12 @@ def due_alerts(
         since = parse_ts(e.get("stale_since"))
         if since is None or (now - since).total_seconds() < after_hours * 3600:
             continue
-        if alerted.get(e["project"]) == e.get("notes_ts"):
+        episode = e.get("notes_ts")
+        # `None == None` would suppress a project with no notes timestamp for
+        # ever. An episode we cannot identify is treated as a new one: a
+        # repeated alert is a nuisance, silence about a stale project is the
+        # failure this check exists to prevent.
+        if episode is not None and alerted.get(e["project"]) == episode:
             continue
         due.append(e)
     return due
@@ -685,16 +690,33 @@ def run_alerts(
     """
     path = state_dir / ALERT_STATE_FILE
     try:
-        alerted = json.loads(path.read_text(encoding="utf-8")).get("alerted") or {}
-    except (OSError, ValueError, AttributeError):
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        alerted = loaded.get("alerted") if isinstance(loaded, dict) else None
+        # A hand-edited or truncated file must not take the alert step down
+        # with it: every shape that is not a mapping of project -> episode is
+        # discarded, which costs at most one repeated notification.
+        if not isinstance(alerted, dict):
+            alerted = {}
+        alerted = {str(k): v for k, v in alerted.items() if isinstance(k, str)}
+    except (OSError, ValueError, AttributeError, TypeError):
         alerted = {}
     due = due_alerts(entries, alerted, now, after_hours)
     if dry_run:
         return due
     if due and notify is not None:
         notify("Lexicon: notes behind", alert_message(due))
+    # Keep the record for anything still stale *and* for anything we could not
+    # see this time. A night where the probe comes back `unknown` -- an
+    # unmounted volume, a git lock, a moved repo -- used to erase the entry and
+    # re-announce the identical episode the next night, which is the repetition
+    # this design set out to end.
+    by_project = {e["project"]: e for e in entries}
+    unresolved = {p for p, e in by_project.items() if e.get("status") == "unknown"}
     still_stale = {e["project"]: e.get("notes_ts") for e in entries if e.get("status") == "stale"}
-    kept = {p: ts for p, ts in alerted.items() if still_stale.get(p) == ts}
+    kept = {
+        p: ts for p, ts in alerted.items()
+        if still_stale.get(p) == ts or p in unresolved or p not in by_project
+    }
     kept.update({e["project"]: e.get("notes_ts") for e in due})
     state_dir.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")

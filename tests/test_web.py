@@ -568,6 +568,35 @@ def test_decision_parser_reads_status_and_supersession(tmp_path):
     assert ds["D-2026-02-02-02"].supersedes == ["D-2026-01-01-01"]
 
 
+def test_a_hyphenated_decision_id_is_read_whole(tmp_path):
+    """Some projects suffix an id with several words, not one token.
+
+    The pattern matched a single segment after the date, so
+    `D-2026-10-15-SJ-FOREVAL-PUBLISHED` parsed as `D-2026-10-15-SJ` with the
+    rest swallowed into the title. Distinct decisions then collided on sight:
+    one project reported 28 duplicate ids that were nothing of the kind, and
+    the single genuine duplicate among them was lost in that noise. The
+    uniqueness guard is only worth having if it reports real collisions.
+    """
+    p = tmp_path / "decisions.md"
+    p.write_text(textwrap.dedent("""\
+        ## D-2026-10-15-SJ-FOREVAL-PUBLISHED — Source-bound successor  [active]
+
+        - Why: one reason
+
+        ## D-2026-10-15-SJ-RAW-AUDIO-IDENTITY-BLOCK — Identity before PCM  [active]
+
+        - Why: another reason
+        """), encoding="utf-8")
+    ds = {d.id: d for d in notes.parse_decisions(p)}
+    assert set(ds) == {
+        "D-2026-10-15-SJ-FOREVAL-PUBLISHED",
+        "D-2026-10-15-SJ-RAW-AUDIO-IDENTITY-BLOCK",
+    }, sorted(ds)
+    assert len(ds) == 2, "two distinct decisions must not collapse to one id"
+    assert ds["D-2026-10-15-SJ-FOREVAL-PUBLISHED"].title == "Source-bound successor"
+
+
 def test_decision_without_a_status_is_unknown_not_active(tmp_path):
     """Phase 3 found 52 of 82 entries missing Status. Guessing would lie."""
     p = tmp_path / "decisions.md"

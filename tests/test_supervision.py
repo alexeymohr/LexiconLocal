@@ -1149,6 +1149,59 @@ def test_a_neglected_project_alerts_once_per_episode_not_every_night(tmp_path: P
     assert len(sent) == 2
 
 
+def test_a_night_that_could_not_probe_does_not_re_arm_the_alert(tmp_path: Path):
+    """An UNKNOWN night must not erase what was already announced.
+
+    The record was kept only for projects still reported stale, so one night
+    where the repo could not be probed -- an unmounted volume, a git lock, a
+    moved repo -- dropped the entry and re-announced the identical episode the
+    next night. A flapping probe then alerted every other night, which is the
+    repetition this design exists to end.
+    """
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import run_alerts
+
+    sent: list[str] = []
+    notify = lambda t, m: sent.append(m)  # noqa: E731
+    stale = _stale("harbor")
+    unknown = {"project": "harbor", "status": "unknown", "notes_ts": stale["notes_ts"],
+               "stale_since": stale["stale_since"], "reason": "repo path does not exist"}
+
+    run_alerts(tmp_path, [stale], now=datetime(2026, 9, 12, tzinfo=timezone.utc), notify=notify)
+    run_alerts(tmp_path, [unknown], now=datetime(2026, 9, 13, tzinfo=timezone.utc), notify=notify)
+    run_alerts(tmp_path, [stale], now=datetime(2026, 9, 14, tzinfo=timezone.utc), notify=notify)
+    assert len(sent) == 1, "the same episode was announced again after a blind night"
+
+
+def test_a_corrupt_state_file_does_not_take_the_alert_step_down(tmp_path: Path):
+    """Fail loud is about the check, not about the bookkeeping beside it."""
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import ALERT_STATE_FILE, run_alerts
+
+    (tmp_path / ALERT_STATE_FILE).write_text('{"alerted": "oops"}', encoding="utf-8")
+    sent: list[str] = []
+    due = run_alerts(tmp_path, [_stale("harbor")],
+                     now=datetime(2026, 9, 12, tzinfo=timezone.utc),
+                     notify=lambda t, m: sent.append(m))
+    assert [e["project"] for e in due] == ["harbor"] and len(sent) == 1
+
+    (tmp_path / ALERT_STATE_FILE).write_text("not json at all", encoding="utf-8")
+    run_alerts(tmp_path, [_stale("kiln")], now=datetime(2026, 9, 12, tzinfo=timezone.utc),
+               notify=lambda t, m: sent.append(m))
+    assert len(sent) == 2
+
+
+def test_an_entry_with_no_episode_stamp_is_never_silently_suppressed(tmp_path: Path):
+    """`alerted.get(p) == e.get("notes_ts")` is None == None when the stamp is
+    absent, which suppressed such a project for ever."""
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import due_alerts
+
+    e = {"project": "harbor", "status": "stale", "stale_since": "2026-09-10T00:00:00Z"}
+    now = datetime(2026, 9, 12, tzinfo=timezone.utc)
+    assert [x["project"] for x in due_alerts([e], {"harbor": None}, now)] == ["harbor"]
+
+
 def test_several_due_projects_arrive_as_one_notification(tmp_path: Path):
     """Closing several sessions at once used to raise one notification each."""
     from datetime import datetime, timezone

@@ -28,7 +28,13 @@ from pathlib import Path
 #: pattern truncates every one of the others at the trailing dash, which
 #: silently turns `B01` into part of the title, collapses eleven unrelated
 #: decisions into one id, and stops supersession references from resolving.
-_ID = r"D-\d{4}-\d{2}-\d{2}-[A-Za-z0-9]+"
+#: The suffix may itself be hyphenated -- `D-2026-10-15-SJ-FOREVAL-PUBLISHED`
+#: is one id, not `...-SJ` with trailing prose. Matching a single segment
+#: truncated every such id to its first token, which made distinct
+#: decisions collide on sight: one project reported 28 duplicate ids that
+#: were nothing of the kind, and the one genuine duplicate among them was
+#: lost in the noise.
+_ID = r"D-\d{4}-\d{2}-\d{2}-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
 _DECISION_H2 = re.compile(rf"^##\s+({_ID})\s*[—\-–:]?\s*(.*?)\s*$")
 #: A bracketed status anywhere in the heading tail.
 _STATUS_TAG = re.compile(r"\[([a-z][a-z ]*)\]\s*$", re.IGNORECASE)

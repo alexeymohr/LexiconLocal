@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Fixed — the verdict line could be fabricated, or silently suppressed
+
+- **The report's verdict is computed from the unembedded-chunk count again.**
+  A loop variable in the capture-freshness section was named `pending`, the
+  same name holding that count, so rendering capture rebound it to the last
+  source's waiting-session total. The verdict then reported that total as
+  "prose chunk(s) are unembedded" — a number invented out of an unrelated
+  measurement — and, when nothing was waiting, overwrote the real count with
+  zero and reported HEALTHY while the embedder was down. The second direction
+  is the 2026-08-19 silent failure the code comment beside it exists to
+  prevent, and it was live in the nightly for six weeks. The existing test
+  could not see it: the fixture declares no capture sources, so the loop never
+  ran. Its replacement declares a fully-captured source and fails without the
+  fix.
+- **A decision id may be hyphenated.** The id pattern matched one segment after
+  the date, so `D-2026-10-15-SJ-FOREVAL-PUBLISHED` parsed as `D-2026-10-15-SJ`
+  with the rest swallowed into the title. Distinct decisions then collided on
+  sight, the uniqueness guard reported dozens of duplicates that were nothing
+  of the kind, and the one genuine duplicate was lost in that noise.
+- **The stale-notes alert step fails loudly and forgets less.** A corrupt state
+  file raised through the nightly job, which discarded the exit status anyway;
+  a night where a repo could not be probed erased the record and re-announced
+  the same episode; and an entry with no episode stamp compared `None == None`
+  and was suppressed for ever. All three now have regression tests.
+
+
 ### Fixed — the capture-stall alarm measured the wrong thing
 
 - **Capture lag is now how long the oldest uncaptured transcript has been
@@ -17,7 +43,7 @@
   trails its original by a fraction of one, and bulk sweeps on a developer
   machine rewrite mtimes across whole trees without touching a byte — the same
   reason the indexer distrusts mtime. A timestamp-based version of this check
-  reported seventeen fully archived sessions as lost.
+  reported a tree's worth of fully archived sessions as lost.
 - The report now says what is waiting ("N session(s) waiting, oldest Xh")
   rather than implying nothing has been archived at all.
 
