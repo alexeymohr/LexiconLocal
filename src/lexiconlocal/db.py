@@ -14,7 +14,7 @@ from typing import Iterable
 
 import sqlite_vec
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -128,40 +128,46 @@ def init_schema(conn: sqlite3.Connection, embed_dims: int) -> None:
     conn.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vecs USING vec0("
         f"chunk_id INTEGER PRIMARY KEY, project TEXT PARTITION KEY, "
-        f"embedding FLOAT[{embed_dims}])"
+        f"source_type TEXT PARTITION KEY, embedding FLOAT[{embed_dims}])"
     )
     conn.commit()
 
 
 def vectors_are_partitioned(conn: sqlite3.Connection) -> bool:
-    """Whether `chunk_vecs` carries the project partition key (schema 4)."""
+    """Whether `chunk_vecs` carries both partition keys (schema 5).
+
+    Schema 4 partitioned by project alone, which left every filter that is not
+    a project reading the whole corpus. A source-type filter is the common one
+    and it crossed the latency bar as the corpus grew.
+    """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunk_vecs'"
     ).fetchone()
-    return bool(row) and "partition key" in ((row[0] or "").lower())
+    ddl = (row[0] or "").lower() if row else ""
+    return "project text partition key" in ddl and "source_type text partition key" in ddl
 
 
 def migrate_vector_partitions(conn: sqlite3.Connection, embed_dims: int) -> int:
-    """Rebuild `chunk_vecs` with a project partition key, keeping the vectors.
+    """Rebuild `chunk_vecs` with both partition keys, keeping the vectors.
 
     A `vec0` table cannot be renamed -- its shadow tables keep the original
     name -- so the replacement has to be created under the final name, which
     means dropping the original first. The embeddings are parked in an
     ordinary table for the duration: they are the one expensive thing in the
-    index and nothing about them changes here, so re-embedding to acquire a
-    column that is derived from `documents` would be absurd.
+    index and nothing about them changes here, so re-embedding to acquire two
+    columns that are derived from `documents` would be absurd.
 
     Returns the number of vectors carried across.
     """
     conn.execute("DROP TABLE IF EXISTS chunk_vecs_migration")
     conn.execute(
         "CREATE TABLE chunk_vecs_migration("
-        "chunk_id INTEGER PRIMARY KEY, project TEXT, embedding BLOB)"
+        "chunk_id INTEGER PRIMARY KEY, project TEXT, source_type TEXT, embedding BLOB)"
     )
     conn.execute(
         """
-        INSERT INTO chunk_vecs_migration(chunk_id, project, embedding)
-        SELECT v.chunk_id, LOWER(COALESCE(d.project, '')), v.embedding
+        INSERT INTO chunk_vecs_migration(chunk_id, project, source_type, embedding)
+        SELECT v.chunk_id, LOWER(COALESCE(d.project, '')), d.source_type, v.embedding
         FROM chunk_vecs v
         JOIN chunks c    ON c.id = v.chunk_id
         JOIN documents d ON d.id = c.doc_id
@@ -172,11 +178,11 @@ def migrate_vector_partitions(conn: sqlite3.Connection, embed_dims: int) -> int:
     conn.execute(
         f"CREATE VIRTUAL TABLE chunk_vecs USING vec0("
         f"chunk_id INTEGER PRIMARY KEY, project TEXT PARTITION KEY, "
-        f"embedding FLOAT[{embed_dims}])"
+        f"source_type TEXT PARTITION KEY, embedding FLOAT[{embed_dims}])"
     )
     conn.execute(
-        "INSERT INTO chunk_vecs(chunk_id, project, embedding) "
-        "SELECT chunk_id, project, embedding FROM chunk_vecs_migration"
+        "INSERT INTO chunk_vecs(chunk_id, project, source_type, embedding) "
+        "SELECT chunk_id, project, source_type, embedding FROM chunk_vecs_migration"
     )
     conn.execute("DROP TABLE chunk_vecs_migration")
     conn.commit()

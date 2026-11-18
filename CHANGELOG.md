@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Fixed — a source-type filter read every vector in the index (schema 5)
+
+- **`chunk_vecs` gains a `source_type` partition key.** Schema 4 partitioned by
+  project, which left every filter that is not a project running a brute-force
+  KNN over the whole corpus. A source type is the common such filter, and as
+  the corpus roughly doubled it crossed the 500 ms golden bar. The gated case
+  went from 648 ms to 303 ms; the pool is unchanged, so nothing is traded for
+  the speed — the candidates are simply drawn from the right shard.
+- The global vector leg survives for a filter with no shard to read, such as a
+  date range on its own, and the known limitation stands for that case alone.
+- Migration carries the existing vectors across rather than recomputing them
+  and runs on the next `lexicon index`. No `PIPELINE_VERSION` bump: parsing,
+  chunking, redaction and attribution are untouched.
+- **Known, not fixed:** a filter on the largest source type is still over the
+  bar. Its two legs now cost about the same, so further gain means reducing a
+  candidate pool, which trades recall — a calibration decision with a
+  measurement behind it, not a hunch.
+
+
 ### Fixed — the verdict line could be fabricated, or silently suppressed
 
 - **The report's verdict is computed from the unembedded-chunk count again.**

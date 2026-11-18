@@ -587,7 +587,8 @@ class Indexer:
             rows = conn.execute(
                 """
                 SELECT c.id AS id, c.text AS text,
-                       LOWER(COALESCE(d.project, '')) AS project
+                       LOWER(COALESCE(d.project, '')) AS project,
+                       d.source_type AS source_type
                 FROM chunks c JOIN documents d ON d.id = c.doc_id
                 WHERE c.embedded=0 AND c.kind=? LIMIT ?
                 """,
@@ -598,14 +599,16 @@ class Indexer:
             ids = [r["id"] for r in rows]
             texts = [r["text"] for r in rows]
             projects = [r["project"] for r in rows]
+            source_types = [r["source_type"] for r in rows]
             vectors = self.embedder.embed(texts)
-            for cid, proj, vec in zip(ids, projects, vectors):
+            for cid, proj, stype, vec in zip(ids, projects, source_types, vectors):
                 # sqlite-vec vec0 tables do not implement UPSERT, so replace
                 # explicitly rather than relying on ON CONFLICT.
                 conn.execute("DELETE FROM chunk_vecs WHERE chunk_id=?", (cid,))
                 conn.execute(
-                    "INSERT INTO chunk_vecs(chunk_id, project, embedding) VALUES(?,?,?)",
-                    (cid, proj, dbmod.serialize_f32(vec)),
+                    "INSERT INTO chunk_vecs(chunk_id, project, source_type, embedding) "
+                    "VALUES(?,?,?,?)",
+                    (cid, proj, stype, dbmod.serialize_f32(vec)),
                 )
                 conn.execute("UPDATE chunks SET embedded=1 WHERE id=?", (cid,))
             conn.commit()
@@ -677,13 +680,14 @@ class Indexer:
                 f"text is unchanged keep their existing embeddings."
             )
         dbmod.set_meta(conn, "pipeline_version", PIPELINE_VERSION)
-        # Schema 4 gave `chunk_vecs` a project partition key so a scoped vector
-        # query reads one shard instead of the whole corpus. The vectors
-        # themselves are unchanged, so they are carried across rather than
-        # recomputed.
+        # Schema 4 gave `chunk_vecs` a project partition key; schema 5 adds one
+        # for source_type, because every filter that was not a project still
+        # read the whole corpus and that crossed the latency bar as the corpus
+        # grew. The vectors themselves are unchanged, so they are carried
+        # across rather than recomputed.
         if not dbmod.vectors_are_partitioned(conn):
             moved = dbmod.migrate_vector_partitions(conn, dims)
-            self.log(f"  schema: partitioned {moved:,} vectors by project (no re-embedding)")
+            self.log(f"  schema: partitioned {moved:,} vectors by project and source type (no re-embedding)")
         dbmod.set_meta(conn, "schema_version", dbmod.SCHEMA_VERSION)
         dbmod.set_meta(conn, "embed_model", self.embedder.model)
         dbmod.set_meta(conn, "embed_dims", str(dims))

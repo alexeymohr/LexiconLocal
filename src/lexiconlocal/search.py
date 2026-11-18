@@ -467,7 +467,7 @@ class Searcher:
 
     def _vec_leg(
         self, query: str, limit: int, filters: "_Filters | None" = None,
-        partitions: list[str] | None = None,
+        partitions: list[str] | None = None, source_partition: str | None = None,
     ) -> list[tuple[int, int, float]]:
         """Nearest chunks: KNN over everything, or an exact scan inside *filters*.
 
@@ -504,6 +504,13 @@ class Searcher:
                     f"WHERE embedding MATCH ? AND k = ? AND project IN ({ph}) "
                     f"ORDER BY distance",
                     (q, limit, *(p.lower() for p in partitions)),
+                ).fetchall()
+            elif source_partition:
+                rows = self.conn.execute(
+                    "SELECT chunk_id, distance FROM chunk_vecs "
+                    "WHERE embedding MATCH ? AND k = ? AND source_type = ? "
+                    "ORDER BY distance",
+                    (q, limit, source_partition),
                 ).fetchall()
             elif filters is not None and filters.any_active:
                 pred, params = filters.sql()
@@ -577,11 +584,19 @@ class Searcher:
                 # a small project, where the global pool routinely returned
                 # none at all.
                 vec = self._vec_leg(query, BROAD_CANDIDATES, partitions=list(projects))
+            elif filters.source_type:
+                # No project, but a source type -- which is its own shard since
+                # schema 5. Partitioning by project alone left this filter
+                # reading every vector in the index, and it crossed the latency
+                # bar as the corpus grew. Same pool as the global branch below,
+                # drawn from the right shard instead of the whole corpus.
+                vec = self._vec_leg(query, BROAD_CANDIDATES,
+                                    source_partition=filters.source_type)
             else:
-                # A non-project filter above the cutoff -- a source type, a date
-                # range -- has no shard to read, so the vector leg stays global.
-                # Lexical starvation is fixed; a vector-only match outside the
-                # global top-k still cannot surface here. Stated, not hidden.
+                # A filter with no shard to read -- a date range on its own --
+                # keeps the global vector leg. Lexical starvation is fixed; a
+                # vector-only match outside the global top-k still cannot
+                # surface here. Stated, not hidden.
                 vec = self._vec_leg(query, BROAD_CANDIDATES)
         else:
             fts = self._fts_leg(query, CANDIDATES)

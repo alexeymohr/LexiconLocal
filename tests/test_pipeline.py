@@ -630,29 +630,32 @@ def test_filter_scoping_is_decided_by_selectivity_not_by_filter_type(indexed, mo
     seen: list[tuple[int, object]] = []
     real_vec = s._vec_leg
 
-    def spy(query, limit, filters=None):
-        seen.append((limit, filters))
-        return real_vec(query, limit, filters)
+    def spy(query, limit, filters=None, partitions=None, source_partition=None):
+        seen.append((limit, filters, source_partition))
+        return real_vec(query, limit, filters, partitions, source_partition)
 
     s._vec_leg = spy
 
     # Small eligible set -> exact scan, scoped to the filter.
     s.search("AAF", source_type="repo-doc", limit=10)
     assert len(seen) == 1
-    limit, filters = seen[0]
+    limit, filters, source_partition = seen[0]
     assert limit == search_mod.SCOPED_CANDIDATES
     assert filters is not None and filters.source_type == "repo-doc"
+    assert source_partition is None, "below the cutoff the exact scan applies every filter"
 
-    # Same filter, forced above the cutoff -> the broad, unscoped fallback.
+    # Same filter, forced above the cutoff -> its own shard, not the corpus.
+    # Partitioning by project alone left this case reading every vector, and
+    # it crossed the latency bar as the corpus grew (schema 5).
     seen.clear()
     monkeypatch.setattr(search_mod, "EXACT_SCAN_MAX_CHUNKS", 0)
     s.search("AAF", source_type="repo-doc", limit=10)
-    assert seen == [(search_mod.BROAD_CANDIDATES, None)]
+    assert seen == [(search_mod.BROAD_CANDIDATES, None, "repo-doc")]
 
     # The unfiltered path is untouched by any of this.
     seen.clear()
     s.search("AAF", limit=10)
-    assert seen == [(search_mod.CANDIDATES, None)], "unfiltered path must be untouched"
+    assert seen == [(search_mod.CANDIDATES, None, None)], "unfiltered path must be untouched"
     s.close()
 
 
@@ -695,18 +698,19 @@ def test_large_project_reads_its_own_partition_not_the_whole_corpus(indexed):
     s.close()
 
 
-def test_a_non_project_filter_above_the_cutoff_still_goes_global(indexed):
-    """A source type or a date range has no shard to read. The fallback stays,
-    narrowed to the case that still needs it."""
+def test_a_source_type_filter_above_the_cutoff_reads_its_own_shard(indexed):
+    """Schema 4 partitioned by project alone, so every other filter still read
+    the whole corpus. A source type is the common one and it crossed the 500 ms
+    bar as the corpus grew; since schema 5 it is a shard of its own."""
     import lexiconlocal.search as search_mod
 
     cfg, _ = indexed
     s = Searcher(cfg, FakeEmbedder())
     calls: list[tuple] = []
     real_vec = s._vec_leg
-    s._vec_leg = lambda q, limit, filters=None, partitions=None: (
-        calls.append((limit, filters, partitions))
-        or real_vec(q, limit, filters, partitions))
+    s._vec_leg = lambda q, limit, filters=None, partitions=None, source_partition=None: (
+        calls.append((limit, partitions, source_partition))
+        or real_vec(q, limit, filters, partitions, source_partition))
 
     original = search_mod.EXACT_SCAN_MAX_CHUNKS
     try:
@@ -715,7 +719,33 @@ def test_a_non_project_filter_above_the_cutoff_still_goes_global(indexed):
     finally:
         search_mod.EXACT_SCAN_MAX_CHUNKS = original
 
-    assert calls and calls[0][2] is None, "no project means no partition to read"
+    assert calls and calls[0][2] == "repo-doc", calls
+    assert calls[0][1] is None, "a source type is not a project partition"
+    assert calls[0][0] == search_mod.BROAD_CANDIDATES
+    s.close()
+
+
+def test_a_filter_with_no_shard_still_goes_global(indexed):
+    """A date range on its own has nothing to partition by. The global fallback
+    survives for exactly that case, and the known limitation with it."""
+    import lexiconlocal.search as search_mod
+
+    cfg, _ = indexed
+    s = Searcher(cfg, FakeEmbedder())
+    calls: list[tuple] = []
+    real_vec = s._vec_leg
+    s._vec_leg = lambda q, limit, filters=None, partitions=None, source_partition=None: (
+        calls.append((limit, partitions, source_partition))
+        or real_vec(q, limit, filters, partitions, source_partition))
+
+    original = search_mod.EXACT_SCAN_MAX_CHUNKS
+    try:
+        search_mod.EXACT_SCAN_MAX_CHUNKS = 0
+        s.search("AAF", after="2000-01-01", limit=10)
+    finally:
+        search_mod.EXACT_SCAN_MAX_CHUNKS = original
+
+    assert calls and calls[0][1] is None and calls[0][2] is None, calls
     assert calls[0][0] == search_mod.BROAD_CANDIDATES
     s.close()
 
@@ -734,6 +764,10 @@ def test_the_vector_table_is_partitioned_and_rows_carry_their_project(indexed):
         ).fetchall()
         assert rows, "vectors were written with no partition value"
         assert all(p[0] == p[0].lower() for p in rows), "partitions must be lowered"
+        stypes = conn.execute(
+            "SELECT DISTINCT source_type FROM chunk_vecs WHERE source_type IS NOT NULL"
+        ).fetchall()
+        assert stypes, "the source_type partition must be written too (schema 5)"
     finally:
         conn.close()
 
