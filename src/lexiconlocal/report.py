@@ -460,6 +460,27 @@ def build_report(cfg: Config) -> Report:
                        f"oldest waiting {f['lag_hours']:.0f}h. Check `lexicon agents`.")
             exit_code = max(exit_code, 1)
 
+    # ---- export freshness --------------------------------------------------
+    # Every other source captures itself. These two cannot: a ChatGPT or Claude
+    # web export is a button a person presses, and nothing in the system can
+    # press it. The nightly job has warned about this all along, but only into
+    # its own log and a notification -- so the one command anybody runs to ask
+    # "is the Lexicon healthy?" answered yes while months of conversations sat
+    # outside it. A gap nobody can see is a gap nobody closes.
+    from .dropbox import EXPORT_STALE_DAYS, export_freshness
+    out.append("")
+    out.append("Export freshness (manual exports -- nothing can fetch these for you)")
+    out.append("-" * 72)
+    for source, age in export_freshness(cfg.lexicon_root):
+        if age is None:
+            out.append(f"  {source:<14} no export has ever arrived")
+        elif age > EXPORT_STALE_DAYS:
+            out.append(f"  {source:<14} newest export is {age} days old "
+                       f"(over the {EXPORT_STALE_DAYS}-day mark) -- "
+                       f"{age} days of conversations are outside the index")
+        else:
+            out.append(f"  {source:<14} newest export is {age} days old")
+
     # ---- stale notes -------------------------------------------------------
     # Capture can be current to the hour while the curated layer -- the one an
     # agent reads first -- describes last month. That is worse than no note,

@@ -304,15 +304,30 @@ from pathlib import Path
 from lexiconlocal.dropbox import stale_sources
 print('; '.join(stale_sources(Path('$LEXICON_ROOT'))))" 2>>"$LOG")
 if [ -n "$STALE" ]; then
+  OLDEST=$("$REPO/.venv/bin/python" -c "
+from pathlib import Path
+from lexiconlocal.dropbox import export_freshness
+ages = [a for _, a in export_freshness(Path('$LEXICON_ROOT')) if a is not None]
+print(max(ages) if ages else 0)" 2>>"$LOG")
+  # A weekly reminder is the right cadence for something a few weeks overdue.
+  # Past three times the mark it has had fifteen chances and not landed, and
+  # repeating it on the same cadence is no longer a reminder, it is wallpaper.
+  # The interval tightens and the wording stops being polite about it.
+  INTERVAL=604800
+  URGENCY="exports are stale"
+  if [ "${OLDEST:-0}" -gt 105 ]; then
+    INTERVAL=86400
+    URGENCY="exports have been unattended for ${OLDEST} days"
+  fi
   STAMP="$STATE_DIR/export-warning.stamp"
   LAST=$(cat "$STAMP" 2>/dev/null || echo 0)
   NOW=$(date +%s)
-  if [ $((NOW - LAST)) -ge 604800 ]; then
+  if [ $((NOW - LAST)) -ge "$INTERVAL" ]; then
     say "export freshness: $STALE"
     [ "$DRY_RUN" = "1" ] || echo "$NOW" > "$STAMP"
-    [ "$DRY_RUN" = "1" ] || notify "LexiconLocal: exports are stale" "$STALE"
+    [ "$DRY_RUN" = "1" ] || notify "LexiconLocal: $URGENCY" "$STALE"
   else
-    say "export freshness: $STALE (notification suppressed, warned within the last 7 days)"
+    say "export freshness: $STALE (notification suppressed, warned within the last $((INTERVAL / 86400)) day(s))"
   fi
 else
   say "export freshness: ok"
