@@ -58,6 +58,21 @@ A detection record is appended to `index/state/agent-detections.jsonl` each time
 
 `lexicon report` asks, per live transcript source (configured as `capture_sources`; `~/.claude/projects` and `~/.codex/sessions` by default), **how long the oldest uncaptured session has been waiting**. Capture is judged on bytes: a transcript only grows, so an archived copy at least as large as its original holds everything written so far. Timestamps cannot carry this — `rsync` stores mtimes to the second, so a faithful copy already trails its original by a fraction of one, and a bulk sweep can rewrite mtimes across a whole tree without changing a byte, which is why the indexer distrusts mtime too. An earlier version compared the newest live file against the newest archived one; that reads the same while a source is used daily and measures idleness the moment it goes quiet, so a weekend away raised a false CAPTURE STALLED with everything correctly archived.
 
+### The archive is the only copy
+
+A live transcript directory is the tool's working state, not a record, and at
+least one of them prunes itself: a Codex session directory that held thousands
+of sessions can be reduced to the handful currently in play, and the directory
+can disappear altogether between runs, which is what `no live source` in the
+nightly log means. Nothing is wrong when that line appears and nothing is
+waiting — but it does mean the archive under `<lexicon_root>/archive/` is the
+sole surviving copy of everything older, and that the nightly rsync is the only
+thing standing between a pruned history and no history. Two consequences worth
+keeping in mind: a capture gap cannot be made up later, because the source will
+not still be there; and whatever backs up the data repo is, in practice, the
+backup for every session ever run. `lexicon report` shows waiting bytes rather
+than a date precisely so a source going quiet reads as quiet, not as broken.
+
 ## Stale notes: the three states
 
 The notes' own date is the data repo's last commit touching `projects/<name>/` — or the mtime of anything under it not yet committed, so a pass that has written its notes but not committed them is not flagged by the very commit it just described. A touched-but-unchanged note file does not move the date. What has happened since is read from the project's repo **at report time, never at index time**: commits on any local branch (`--branches`, which includes linked worktrees and excludes stashes), uncommitted paths newer than the notes, and archived sessions that *started* after the notes. Commits touching only `CLAUDE.md`, `AGENTS.md` or `.claude/` are Lexicon-convention maintenance and do not count; uncommitted paths the index would exclude do not count either. Nothing from a live repo's git history is stored — the index stays rebuildable from the data repo's files alone.
