@@ -23,6 +23,16 @@ CHATGPT_ZIP_RE = re.compile(r"^(chatgpt|openai|conversations|export).*\.zip$", r
 #: <sha256>-<YYYY-MM-DD-HH-MM-SS>-<hash> holding conversations-NNN.json shards.
 #: It is identified by its contents, not its name, which is opaque.
 CHATGPT_SHARD_GLOB = "conversations-*.json"
+#: Claude offers a second, much smaller export holding only the distilled
+#: memory -- `areas/`, `topics/`, `people/`, a profile -- and no conversations
+#: whatever. It downloads in seconds where the account export takes hours,
+#: which makes it very easy to mistake for the real thing.
+CLAUDE_MEMORY_ZIP_RE = re.compile(r"^claude-memory.*\.zip$", re.IGNORECASE)
+#: What a directory must actually contain to count as an export of its source.
+#: Freshness used to be read from a date in the folder's name, so anything
+#: dropped beside a real export with a date on it refreshed the clock for a
+#: source it held nothing for.
+CONVERSATION_GLOB = "conversations*.json"
 
 IGNORED_NAMES = {".DS_Store", ".localized"}
 
@@ -61,6 +71,14 @@ def classify_drop(entry: Path, lexicon_root: Path, today: date | None = None) ->
         return DropEntry(entry, "chatgpt-dir",
                          lexicon_root / "archive" / "chatgpt" / name,
                          "ChatGPT account export (already extracted)")
+
+    if entry.is_file() and entry.suffix.lower() == ".zip" and CLAUDE_MEMORY_ZIP_RE.match(name):
+        # Deliberately not `archive/claude/`: that directory is what the
+        # conversation-freshness clock reads, and a memory export filed there
+        # would answer a question it holds no data for.
+        return DropEntry(entry, "claude-memory-zip",
+                         lexicon_root / "archive" / "claude-memory" / entry.stem,
+                         "Claude memory export (no conversations)")
 
     # A bare directory holding conversations.json is a Claude export someone
     # renamed or extracted by hand -- accept it rather than lose it.
@@ -109,12 +127,30 @@ def _batch_date(path: Path) -> date | None:
         return None
 
 
+def holds_conversations(child: Path) -> bool:
+    """Whether an archived batch actually contains conversations.
+
+    The date is still read from the name, which is cheap and has always been
+    right for a real export. What the name cannot say is whether the thing is
+    an export at all. Anything with a date in its name, filed beside the real
+    batches, used to refresh the clock -- and the obvious candidate is the
+    other export the same account offers: a memory archive, named for the day
+    it was made, holding not one conversation. Clearing a months-old warning
+    with a file that answers a different question is worse than the warning.
+    """
+    if child.is_file():
+        return False
+    return any(child.rglob(CONVERSATION_GLOB))
+
+
 def newest_export_date(archive_subdir: Path) -> date | None:
     if not archive_subdir.exists():
         return None
     dates = []
     for child in archive_subdir.iterdir():
         if child.name in IGNORED_NAMES or child.name in {"README.md", ".gitkeep"}:
+            continue
+        if not holds_conversations(child):
             continue
         d = _batch_date(child)
         if d:

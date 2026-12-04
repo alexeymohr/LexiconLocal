@@ -23,7 +23,8 @@ from .indexer import SOURCE_KEYS
 PENDING_SOURCES = {
     "chatgpt": "ChatGPT account export has not been dropped into archive/chatgpt/",
     "claude-export": "Claude account export has not been dropped into archive/claude/",
-    "claude-memory": "Claude account export has not been dropped into archive/claude/",
+    "claude-memory": ("neither a Claude account export (archive/claude/) nor a "
+                      "memory export (archive/claude-memory/) has been dropped"),
     "claude-project": "Claude account export has not been dropped into archive/claude/",
 }
 

@@ -462,6 +462,27 @@ class Indexer:
         # and documents are counted by docs_written.
         st.files_parsed += sum(len(s["parsed"]) for s in surveys)
 
+    def index_claude_memory(self, conn: sqlite3.Connection) -> None:
+        """The standalone memory export: markdown, no conversations.
+
+        The account export already carries this layer inside `memories.json`,
+        and it is parsed from there into the same `claude-memory` source. This
+        is the same layer delivered as files, and it arrives on its own
+        schedule -- in seconds rather than hours -- so in practice it is far
+        more current than the conversation export it ships beside. Both are
+        kept: each is a snapshot of what was remembered on a given day, and
+        identical text between two snapshots collapses on its content hash
+        without any help from here.
+
+        It lives under its own archive directory rather than with the
+        conversation batches, because that is what stops a memory archive
+        answering a question about conversations.
+        """
+        root = self.cfg.archive_dir / "claude-memory"
+        if not root.exists():
+            return
+        self._index_side_files(conn, root, "claude-memory", "claude-memory", (".md",))
+
     def index_claude_export(self, conn: sqlite3.Connection) -> None:
         """Claude account export: conversations, memories, and projects.
 
@@ -706,6 +727,7 @@ class Indexer:
             ("codex transcripts", self.index_codex),
             ("chatgpt export", self.index_chatgpt),
             ("claude export", self.index_claude_export),
+            ("claude memory export", self.index_claude_memory),
         ):
             self.log(f"  {label} ...")
             fn(conn)

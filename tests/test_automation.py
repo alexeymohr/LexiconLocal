@@ -220,13 +220,88 @@ def test_chatgpt_extracted_directory_is_recognised(tmp_path):
     assert e.destination == root / "archive" / "chatgpt" / d.name
 
 
+def test_a_memory_export_is_filed_away_from_the_conversation_archive(tmp_path):
+    """The small, fast export is not the big, slow one.
+
+    An account offers both, and the memory archive downloads in seconds where
+    the conversation export takes hours -- so it is the one that arrives first
+    and looks like success. It holds no conversations at all, and filing it
+    with them would answer the freshness question with the wrong data.
+    """
+    from lexiconlocal.dropbox import classify_drop
+
+    root = tmp_path / "Lexicon"
+    z = tmp_path / "drop" / "claude-memory-2026-08-18.zip"
+    z.parent.mkdir(parents=True)
+    z.write_bytes(b"PK\x03\x04")
+    e = classify_drop(z, root)
+    assert e.kind == "claude-memory-zip"
+    assert e.destination == root / "archive" / "claude-memory" / "claude-memory-2026-08-18"
+    assert (root / "archive" / "claude") not in e.destination.parents
+
+
+def test_a_dated_folder_without_conversations_does_not_refresh_the_clock(tmp_path):
+    """Freshness is a claim about conversations, so it must look for some.
+
+    The date is read from the folder's name, which is right for a real export
+    and says nothing about what the folder holds. Anything dated dropped in
+    beside them used to clear the warning -- turning a months-old gap green
+    while not one conversation had arrived, which is the failure this whole
+    report exists to make impossible.
+    """
+    from datetime import date
+    from lexiconlocal.dropbox import newest_export_date
+
+    archive = tmp_path / "archive" / "claude"
+    real = archive / "data-abc-batch-0000-2026-01-10"
+    real.mkdir(parents=True)
+    (real / "conversations.json").write_text("[]", encoding="utf-8")
+
+    impostor = archive / "claude-memory-2026-06-30"
+    (impostor / "areas").mkdir(parents=True)
+    (impostor / "areas" / "widgets.md").write_text("# Widgets\n", encoding="utf-8")
+
+    assert newest_export_date(archive) == date(2026, 1, 10)
+
+
+def test_a_dropped_memory_export_reaches_the_index(lexicon_tree):
+    """Filing it somewhere new is only half the job.
+
+    A directory the indexer does not walk is a directory whose contents do not
+    exist as far as search is concerned, and the failure is silent: the files
+    are plainly there on disk, so nothing looks wrong.
+    """
+    from lexiconlocal.config import load_config
+    from lexiconlocal.indexer import Indexer
+    from tests.test_pipeline import FakeEmbedder
+
+    cfg = load_config(lexicon_tree / "config.yaml")
+    mem = cfg.archive_dir / "claude-memory" / "claude-memory-2026-08-18" / "extracted" / "areas"
+    mem.mkdir(parents=True)
+    (mem / "widgets.md").write_text(
+        "# Widgets\n\nThe widget runner is configured from a single file and "
+        "retries three times before giving up.\n", encoding="utf-8")
+
+    Indexer(cfg, FakeEmbedder(), verbose=False).run(full=True, batch_size=4)
+
+    import sqlite3
+    conn = sqlite3.connect(cfg.db_path)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT path FROM documents WHERE source_type = 'claude-memory'").fetchall()
+    conn.close()
+    assert any("widgets.md" in r["path"] for r in rows), \
+        "a memory export under its own archive directory must be indexed"
+
+
 def test_every_drop_kind_has_a_daily_script_handler():
     """A kind with no `case` branch would leave an export sitting there forever."""
     import re
 
     script = (Path(__file__).resolve().parents[1] / "scripts" / "lexicon_daily.sh").read_text()
     handled = set(re.findall(r"^\s{8}([a-z-]+)\)$", script, re.MULTILINE))
-    assert {"claude-batch", "chatgpt-zip", "chatgpt-dir", "unrecognised"} <= handled
+    assert {"claude-batch", "chatgpt-zip", "chatgpt-dir", "claude-memory-zip",
+            "unrecognised"} <= handled
     assert "*)" in script, "no catch-all: an unknown kind would be silently dropped"
 
 
@@ -265,12 +340,25 @@ def test_scan_ignores_dotfiles_but_reports_everything_else(tmp_path):
 # Export freshness
 # --------------------------------------------------------------------------
 
+def _export_dir(parent: Path, name: str) -> Path:
+    """A directory that counts as an export: dated name *and* conversations.
+
+    Freshness asks whether conversations have arrived, so a fixture that is
+    only a dated empty folder no longer answers it -- which is the point of
+    the check, not an inconvenience of it.
+    """
+    d = parent / name
+    d.mkdir(parents=True)
+    (d / "conversations.json").write_text("[]", encoding="utf-8")
+    return d
+
+
 def test_freshness_distinguishes_never_arrived_from_stale(tmp_path):
     from datetime import date
     from lexiconlocal.dropbox import export_freshness
     root = tmp_path / "Lexicon"
     (root / "archive" / "chatgpt").mkdir(parents=True)
-    (root / "archive" / "claude" / "export-2026-08-01").mkdir(parents=True)
+    _export_dir(root / "archive" / "claude", "export-2026-08-01")
     got = dict(export_freshness(root, today=date(2026, 8, 18)))
     assert got["chatgpt"] is None, "never arrived must not read as 0 days old"
     assert got["claude"] == 17
@@ -281,7 +369,7 @@ def test_stale_sources_wording(tmp_path):
     from lexiconlocal.dropbox import stale_sources
     root = tmp_path / "Lexicon"
     (root / "archive" / "chatgpt").mkdir(parents=True)
-    (root / "archive" / "claude" / "export-2026-01-01").mkdir(parents=True)
+    _export_dir(root / "archive" / "claude", "export-2026-01-01")
     msgs = stale_sources(root, today=date(2026, 8, 18))
     assert any("no export has ever arrived" in m for m in msgs)
     assert any("days old" in m for m in msgs)
@@ -292,7 +380,7 @@ def test_fresh_export_produces_no_warning(tmp_path):
     from lexiconlocal.dropbox import stale_sources
     root = tmp_path / "Lexicon"
     for s in ("chatgpt", "claude"):
-        (root / "archive" / s / "export-2026-08-15").mkdir(parents=True)
+        _export_dir(root / "archive" / s, "export-2026-08-15")
     assert stale_sources(root, today=date(2026, 8, 18)) == []
 
 
@@ -303,7 +391,7 @@ def test_claude_batch_timestamp_is_parsed_for_freshness(tmp_path):
     root = tmp_path / "Lexicon" / "archive" / "claude"
     root.mkdir(parents=True)
     ts = int(datetime(2026, 8, 18, 12, 0).timestamp())
-    (root / f"data-abc-{ts}-hash-batch-0000").mkdir()
+    _export_dir(root, f"data-abc-{ts}-hash-batch-0000")
     assert newest_export_date(root) == date(2026, 8, 18)
 
 

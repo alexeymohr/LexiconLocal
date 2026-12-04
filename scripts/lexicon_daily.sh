@@ -171,6 +171,24 @@ print(json.dumps(plan))" 2>>"$LOG")
             problem "could not copy ChatGPT export $(basename "$P")"
           fi
           ;;
+        claude-memory-zip)
+          # The memory export: small, fast, and no conversations in it. Filed
+          # under its own archive directory so that the conversation
+          # freshness clock, which reads archive/claude/, is not answered by
+          # data that cannot answer it.
+          if [ "$DRY_RUN" = "1" ]; then say "drop: would file+extract $(basename "$P") -> $DEST"; continue; fi
+          mkdir -p "$DEST"
+          if cp -p "$P" "$DEST/$(basename "$P")" 2>>"$LOG"; then
+            if (cd "$DEST" && /usr/bin/unzip -qo "$(basename "$P")" -d extracted) >>"$LOG" 2>&1; then
+              say "drop: filed + extracted Claude memory export $(basename "$P") -> $DEST"
+              rm -f "$P"
+            else
+              problem "unzip failed for $(basename "$P") (zip kept at $DEST)"
+            fi
+          else
+            problem "could not copy Claude memory export $(basename "$P")"
+          fi
+          ;;
         chatgpt-dir)
           # The 2026-08-18 export arrived already extracted: an opaquely named
           # directory of conversations-NNN.json shards. Move it whole.
