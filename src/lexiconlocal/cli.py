@@ -331,8 +331,24 @@ def _cmd_distill_stale(args: argparse.Namespace, cfg) -> int:
             return 0
         project = resolved
 
-    entries = stale_notes(cfg, limit=args.limit, project=project,
-                          include_current=bool(project))
+    # Alerting reads the probe differently from display. `run_alerts` retires a
+    # remembered alert when the project comes back current, and it recognises
+    # that only by seeing the project in this list: anything absent is treated
+    # as "could not look" and kept, so that an unmounted volume or a git lock
+    # does not re-announce an episode already sent. A probe that returns only
+    # the stale ones therefore never retires anything, and the state file grows
+    # a tail of projects that were distilled long ago -- each one able to
+    # swallow a real alert later, if that project falls behind again without
+    # its notes having moved. `--limit` is excluded for the same reason: it is
+    # a display affordance, and a project below the cut is not a project that
+    # is current. Alert mode returns before any of the listings below, so the
+    # wider probe costs nothing that is printed.
+    entries = stale_notes(
+        cfg,
+        limit=None if args.alert else args.limit,
+        project=project,
+        include_current=bool(args.alert) or bool(project),
+    )
 
     if args.alert:
         from datetime import datetime, timezone
