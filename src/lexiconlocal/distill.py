@@ -252,6 +252,19 @@ STATUS_STALE = "stale"
 STATUS_UNKNOWN = "unknown"
 
 
+def _local_date(dt: datetime) -> str:
+    """The calendar date *dt* fell on where the operator is sitting.
+
+    Every timestamp in this module is carried and compared in UTC, which is
+    what makes the arithmetic sound. Rendering in UTC is a different matter: a
+    commit made at 17:16 in UTC-8 is 01:16 the next day in UTC, so the report
+    printed tomorrow's date for work done this evening and read as though the
+    probe had lost its grip on time. Dates a person reads are local; the
+    instants the code compares stay UTC.
+    """
+    return dt.astimezone().date().isoformat()
+
+
 @dataclass
 class StaleEntry:
     project: str
@@ -356,8 +369,6 @@ def stale_notes(
 
     *project* restricts the sweep to one notes directory, by its name.
     """
-    from datetime import timezone as _tz
-
     from . import staleness as S
 
     threshold = STALE_NOTES_DAYS if threshold_days is None else threshold_days
@@ -375,7 +386,7 @@ def stale_notes(
             if stamp is None:
                 continue  # an empty notes directory has nothing to be behind
             since = stamp.ts
-            notes_date = since.date().isoformat()
+            notes_date = _local_date(since)
 
             streams = [g for n in names for g in cfg.content_streams.get(n, [])]
             declared_no_repo = bool(names & cfg.no_repo)
@@ -440,11 +451,11 @@ def stale_notes(
                 latest, gap = None, 0
             out.append(StaleEntry(
                 pdir_name, status, notes_date,
-                latest.date().isoformat() if latest else None, gap, sig.newer_docs,
+                _local_date(latest) if latest else None, gap, sig.newer_docs,
                 notes_ts=S._iso(since), notes_signal=stamp.signal,
                 commits=commits, sessions=sig.started_after, uncommitted=uncommitted,
                 newest_commit=(
-                    {"date": newest_commit.ts.astimezone(_tz.utc).date().isoformat(),
+                    {"date": _local_date(newest_commit.ts),
                      "subject": newest_commit.subject} if newest_commit else None),
                 repos=[str(a.repo) for a in probed], reason=reason,
                 stream_files=stream_files, activity_signal=activity_signal,

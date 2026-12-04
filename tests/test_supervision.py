@@ -697,12 +697,36 @@ def test_init_index_template_parses_as_empty(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 import subprocess
+import time as _time
 
 from tests.conftest import _write, _write_jsonl
 
 NOTES_TS = "2026-08-15T12:00:00Z"      # when the curated notes were committed
 BASELINE_TS = "2026-08-10T12:00:00Z"   # the repo as the notes described it
 LATER_TS = "2026-08-20T12:00:00Z"      # project work after the notes
+
+
+@pytest.fixture(autouse=True)
+def _fixed_zone():
+    """Pin the local zone for every test in this module.
+
+    The dates these tests assert on are rendered where the reader sits, so
+    without a fixed zone they assert on the host's. The fixture stamps are
+    noon UTC, which is the same calendar day in the Americas and Europe and a
+    different one in Auckland -- the suite would pass here and fail there, for
+    nothing to do with the code. UTC makes the expected strings exact.
+    """
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
+    _time.tzset()
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = before
+        _time.tzset()
 
 
 def _git(repo: Path, *args: str, when: str | None = None) -> str:
@@ -798,6 +822,28 @@ def test_stale_notes_starts_current_on_the_fixture(stale_tree):
     assert e.status == "current" and e.notes_signal == "commit"
     assert e.notes_date == "2026-08-15"
     assert _entries(stale_tree) == {}
+
+
+def test_an_evening_commit_is_not_reported_as_tomorrow(stale_tree):
+    """Dates in the report are the reader's, not UTC's.
+
+    Work done at half past eleven at night in UTC-7 happened on the 20th. Held
+    in UTC -- which is how every comparison in the probe is done, correctly --
+    the same instant is the 21st. Rendering that instant in UTC printed a date
+    in the future next to a commit the operator had just made, and a report
+    that appears not to know what day it is invites nobody to trust its other
+    numbers.
+    """
+    cfg = stale_tree
+    os.environ["TZ"] = "America/Los_Angeles"   # the enclosing fixture restores it
+    _time.tzset()
+    forge = cfg.lexicon_root.parent / "programming" / "Forge"
+    # 2026-08-20 23:30 local (UTC-7 in August) == 2026-08-21 06:30 UTC.
+    _commit(forge, {"src/main.py": "VERSION = '2.0'\n"}, "Late one", "2026-08-21T06:30:00Z")
+    _reindex(cfg)
+    e = _entries(cfg)["forge"]
+    assert e.newest_commit == {"date": "2026-08-20", "subject": "Late one"}
+    assert e.activity_date == "2026-08-20"
 
 
 # 1. Blind spot 1: a commit that touched no Markdown never enters the index.
@@ -1114,6 +1160,68 @@ def test_project_for_path_resolves_a_subdirectory_of_the_repo(stale_tree):
 
 def _stale(project, notes_ts="2026-09-01T00:00:00Z", since="2026-09-10T00:00:00Z", status="stale"):
     return {"project": project, "status": status, "notes_ts": notes_ts, "stale_since": since}
+
+
+def test_the_nightly_alert_shows_the_state_file_every_project_it_probed(stale_tree, monkeypatch):
+    """The caller's half of the contract above.
+
+    `run_alerts` retires a record only for a project it is shown as current,
+    and the nightly job is the only thing that calls it. Asking the probe for
+    the stale projects alone -- which is what the report wants -- hands it a
+    list in which no project is ever current, so nothing is ever retired and
+    the reasonable-looking code above never gets the chance to work. The bug
+    lived entirely in the argument, which is why it needs its own test.
+    """
+    import argparse
+    from lexiconlocal import staleness as S
+    from lexiconlocal.cli import _cmd_distill_stale
+
+    seen: list[list[dict]] = []
+    monkeypatch.setattr(S, "run_alerts", lambda *a, **kw: seen.append(a[1]) or [])
+
+    args = argparse.Namespace(project=None, limit=5, alert=True, dry_run=True)
+    assert _cmd_distill_stale(args, stale_tree) == 0
+
+    assert seen, "the alert step must have run"
+    statuses = {e["status"] for e in seen[0]}
+    assert "current" in statuses, (
+        "a probe with no current projects can never retire an alert record")
+
+
+def test_a_project_that_came_back_current_stops_occupying_the_state_file(tmp_path: Path):
+    """An alert retires when the project does, or it silences a later one.
+
+    The state file remembers the episode a project was alerted for, and keeps
+    the record for anything the probe could not see -- so that a night with an
+    unmounted volume does not re-announce an episode already sent. Pass the
+    probe only the stale projects and every project that recovers looks
+    exactly like one that could not be seen, so its record is kept for ever.
+    That record is a loaded gun: if the project falls behind again on the same
+    notes -- the notes never moved, so it is the same episode by the only
+    identity there is -- the alert it deserves is swallowed as a repeat.
+    """
+    from datetime import datetime, timezone
+    from lexiconlocal.staleness import ALERT_STATE_FILE, run_alerts
+    import json
+
+    sent: list[str] = []
+    notify = lambda t, m: sent.append(m)  # noqa: E731
+
+    # Night one: behind, and announced.
+    run_alerts(tmp_path, [_stale("harbor")],
+               now=datetime(2026, 9, 11, 3, 30, tzinfo=timezone.utc), notify=notify)
+    assert len(sent) == 1
+
+    # Night two: someone did the work, and the probe reports it current.
+    run_alerts(tmp_path, [_stale("harbor", status="current")],
+               now=datetime(2026, 9, 12, 3, 30, tzinfo=timezone.utc), notify=notify)
+    state = json.loads((tmp_path / ALERT_STATE_FILE).read_text())
+    assert "harbor" not in state["alerted"], "a recovered project must give up its slot"
+
+    # Night three: behind again, on notes that never moved. That is a real gap.
+    run_alerts(tmp_path, [_stale("harbor")],
+               now=datetime(2026, 9, 13, 3, 30, tzinfo=timezone.utc), notify=notify)
+    assert len(sent) == 2, "the second lapse must still be announced"
 
 
 def test_an_alert_waits_until_a_project_has_been_behind_for_a_day():
