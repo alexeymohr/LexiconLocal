@@ -200,6 +200,16 @@ CONFIDENCE_COVERED = 0.80
 #: than the status quo it replaces. `golden_queries.py` re-measures the
 #: separation on every run, because an absolute number on a growing corpus
 #: cannot be trusted to stay calibrated on its own.
+#:
+#: Re-measured 2026-12-05, when `_lexical_coverage` stopped counting function
+#: words and so changed what this number is a threshold *on*. It was left where
+#: it is, because every band moved away from it rather than toward it: the
+#: worst present median rose from 0.89 to 1.00, the absent probes' own
+#: confidences did not move at all (their words are not function words), and
+#: the median confidence of an unrelated chunk fell from 0.39 to the floor. A
+#: threshold does not need moving because the thing it separates got easier to
+#: separate -- and this one is deliberately nearer the absent side, which the
+#: wider gap preserves.
 CONFIDENCE_ABSENT_MEDIAN = 0.60
 
 #: Said in a sentence rather than left implicit in a number, because the
@@ -215,8 +225,53 @@ _TERM = re.compile(r"[A-Za-z0-9_]{3,}")
 
 
 def _lexical_coverage(query: str, text: str) -> float:
-    """Fraction of the query's distinct content terms present in *text*."""
+    """Fraction of the query's distinct *carrying* terms present in *text*.
+
+    "Content terms" was the word used here for three months and the code did
+    not mean it: the term pattern takes every run of three or more word
+    characters, so `the`, `and`, `what`, `how`, `does` and `where` all counted
+    as terms of the query and all are present in any paragraph of English. A
+    chunk therefore drew coverage -- and through `_confidence`, which takes the
+    better of coverage and vector similarity, drew *confidence* -- from being
+    prose. Measured over a fixed sample of 2,000 random chunks against six
+    natural questions, none of the pairs related: median reported confidence on
+    an unrelated chunk was 0.39, where the floor is `MIN_CONFIDENCE`. One
+    eight-term question, six of whose terms were function words, sat at 0.47.
+    That is the "we have nothing" signal quietly answering "we have something".
+
+    Function words are therefore not terms. `_STOPWORDS` is shared with the
+    lexical leg, which does not search for them either -- one notion of what a
+    query is about, used by the retrieval and by the confidence placed in it.
+    On the same sample the median falls to 0.15, the floor itself, and the mean
+    from 0.41 to 0.26.
+
+    What this does not fix, measured rather than assumed:
+
+    * The membership test is a substring, so a term counts as present when it
+      is buried inside a longer word. That is load-bearing and is left alone
+      deliberately: in a corpus of code it is what lets a query about a concept
+      match the identifiers built out of its name, and the cases it gets wrong
+      (a short term inside an unrelated longer word) are the same mechanism.
+      Whole-word matching would cut the unrelated-chunk tail above
+      `CONFIDENCE_COVERED` from 2.73% to 0.58% of sampled pairs and would also
+      stop a singular query term matching its own plural. That is a trade, not
+      a fix, and wants its own measurement.
+    * Dropping terms makes the fraction coarser, because each surviving term is
+      worth more of it. A two-word carrying set reaches 1.00 on any chunk
+      holding both, and the share of unrelated pairs above
+      `CONFIDENCE_COVERED` rose from 1.38% to 2.73% as a result. The median and
+      the mean both improved, so this is a sharper signal and not a worse one
+      -- and the banner reads the *median* of a page, which no single chunk
+      decides. Recorded because the direction is genuinely mixed.
+
+    A query of nothing but function words keeps them, exactly as the leg does.
+    Scoring such a query 0.0 would be worse than the inflation: it would hand
+    every result the confidence floor and fire the not-covered banner on a
+    query the corpus may well answer.
+    """
     terms = {t.lower() for t in _TERM.findall(query)}
+    carrying = {t for t in terms if t not in _STOPWORDS}
+    terms = carrying or terms
     if not terms:
         return 0.0
     low = text.lower()

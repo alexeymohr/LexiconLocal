@@ -7,6 +7,8 @@ corrections that came out of running the real index.
 
 from __future__ import annotations
 
+import re
+
 from lexiconlocal.search import (
     BOOSTS,
     MIN_CONFIDENCE,
@@ -243,3 +245,81 @@ def test_an_empty_query_still_produces_a_valid_match_expression():
     from lexiconlocal.search import _fts_query
 
     assert _fts_query("   ") == '""'
+
+
+# --- confidence must not be drawn from the text being English ---------------
+#
+# `_confidence` takes the better of vector similarity and lexical coverage, so
+# anything that inflates coverage inflates the "we have nothing" signal. The
+# term pattern takes every run of three or more word characters, which made
+# the, and, what, how, does and where terms of the query -- and every one of
+# them is present in any paragraph of prose.
+
+
+def test_an_unrelated_paragraph_of_prose_draws_no_confidence():
+    """The defect: a chunk scoring for being English rather than relevant."""
+    q = "where are the tests and what do they cover"
+    unrelated = (
+        "The operator asked what the delivery date was and where they should "
+        "send the invoice, and so we agreed that they are to be paid monthly."
+    )
+    assert _lexical_coverage(q, unrelated) == 0.0
+    assert _confidence(None, _lexical_coverage(q, unrelated)) == MIN_CONFIDENCE
+
+
+def test_a_function_word_is_not_something_a_query_is_about():
+    from lexiconlocal.search import _STOPWORDS, _TERM
+
+    q = "how does the indexer decide what to skip"
+    # Most of this question's terms are function words ...
+    terms = {t.lower() for t in _TERM.findall(q)}
+    assert len({t for t in terms if t in _STOPWORDS}) > len(terms) / 2
+    # ... and a text holding only those must not count as covering it.
+    assert _lexical_coverage(q, "how does one do what they are for") == 0.0
+
+
+def test_the_carrying_words_still_count_in_full():
+    q = "how does the indexer decide what to skip"
+    assert _lexical_coverage(q, "the indexer will decide what to skip") == 1.0
+    assert _confidence(None, _lexical_coverage(q, "the indexer decides to skip")) == 1.0
+
+
+def test_coverage_is_proportional_to_the_carrying_words_present():
+    q = "which constants were calibrated and on what measurement"
+    # carrying: constants, calibrated, measurement
+    assert _lexical_coverage(q, "the constants were set") == 1 / 3
+    assert _lexical_coverage(q, "the constants were calibrated") == 2 / 3
+
+
+def test_a_query_of_nothing_but_function_words_is_still_scored():
+    """Scoring it 0.0 would fire the not-covered banner on every result."""
+    assert _lexical_coverage("what is this about", "what is this about then") == 1.0
+    assert _lexical_coverage("what is this about", "an unrelated sentence") == 0.0
+
+
+def test_coverage_and_the_lexical_leg_agree_on_what_a_query_is_about():
+    """One notion of the query, shared by retrieval and by confidence in it.
+
+    Were these to drift, the leg would retrieve on one set of terms and the
+    confidence attached to the result would be computed from another -- so a
+    result could be retrieved on terms it is then not credited for, or
+    credited for terms that were never searched.
+    """
+    from lexiconlocal.search import _fts_query
+
+    for q in (
+        "how does the indexer decide what to skip",
+        "which constants were calibrated and on what measurement",
+        "what decisions and constraints govern this",
+        "where are the tests and what do they cover",
+    ):
+        searched = [t.strip('"') for t in _fts_query(q).split(" OR ")]
+        # A text made of exactly what the leg searched for is fully covered.
+        assert _lexical_coverage(q, " ".join(searched)) == 1.0, q
+        # A text made of everything the leg left out is not covered at all.
+        left_out = [
+            t for t in re.findall(r"[A-Za-z0-9_]{3,}", q)
+            if t.lower() not in {s.lower() for s in searched}
+        ]
+        assert left_out, f"{q} has no dropped words to check"
+        assert _lexical_coverage(q, " ".join(left_out)) == 0.0, q
