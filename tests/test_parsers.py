@@ -200,6 +200,109 @@ def test_chatgpt_survey_excludes_pii_and_bulk_and_flags_nothing_unknown(
     assert sorted(sv["parsed"]) == ["conversations-000.json", "conversations-001.json"]
 
 
+def _group_chats(export: Path, chats: list[dict]) -> Path:
+    import json as _json
+    f = export / "group_chats.json"
+    f.write_text(_json.dumps({"chats": chats}), encoding="utf-8")
+    return f
+
+
+def _page(export: Path, page_id: str, title: str, text: str) -> Path:
+    """A page directory shaped like the export's: a projection, plus history."""
+    import json as _json
+    d = export / "pages" / page_id
+    (d / "content" / "checkpoints").mkdir(parents=True)
+    (d / "content" / "history").mkdir(parents=True)
+    (d / "metadata.json").write_text('{"document_type": "page"}', encoding="utf-8")
+    (d / "content" / "current.json").write_text(_json.dumps({
+        "projection": {"page_id": page_id, "title": title,
+                       "materialized_search_text": text,
+                       "updated_at": "2026-11-03T19:08:29.333148Z"},
+        "head": {"checkpoint_sequence": 0}, "deltas": [], "through_sequence": 0,
+    }), encoding="utf-8")
+    # An earlier revision of the same document, which must not become a second
+    # document: a page indexed once per draft would bury itself.
+    (d / "content" / "checkpoints" / "checkpoint_old.json").write_text(
+        _json.dumps({"document": {"yjs_state_update": "AAEC"},
+                     "checkpoint": {"sequence": 0}}), encoding="utf-8")
+    (d / "content" / "history" / "000000.json").write_text("[]", encoding="utf-8")
+    return d
+
+
+def test_a_group_chat_becomes_one_document_keyed_by_its_own_id(
+    lexicon_tree, chatgpt_export
+):
+    """Group chats arrived in a later export, in a shape of their own.
+
+    Flat messages with a role and a text, none of the branch mapping the
+    sharded conversations need -- so they were read by nothing, and hundreds
+    of messages sat in the archive outside the index.
+    """
+    _group_chats(chatgpt_export, [{
+        "id": "gc1", "name": "Planning thread", "created_at": "2026-11-01T10:00:00+00:00",
+        "updated_at": "2026-11-02T10:00:00+00:00", "members": [{"id": "m1"}],
+        "messages": [
+            {"role": "user", "text": "GROUPCHAT_QUESTION_MARKER?", "created_at": "2026-11-01T10:00:00+00:00"},
+            {"role": "assistant", "text": "GROUPCHAT_ANSWER_MARKER.", "created_at": "2026-11-01T10:00:05+00:00"},
+            {"role": "user", "text": "   ", "created_at": "2026-11-01T10:00:09+00:00"},
+        ],
+    }])
+    docs = [d for d in _cg(lexicon_tree) if d.extra.get("kind") == "group-chat"]
+    assert len(docs) == 1, "one document per chat, not per message"
+    d = docs[0]
+    assert d.path.endswith("#group_chat=gc1"), "keyed by chat id so a later export updates it"
+    assert d.title == "Planning thread"
+    blob = _all_text(d)
+    assert "GROUPCHAT_QUESTION_MARKER" in blob and "GROUPCHAT_ANSWER_MARKER" in blob
+    assert "user:" in blob and "assistant:" in blob, "roles are part of the text"
+    assert d.extra["message_count"] == 2, "a message with no text is not a message"
+
+
+def test_a_page_is_indexed_once_at_its_current_state(lexicon_tree, chatgpt_export):
+    """Pages carry their own revision history; only the current state counts."""
+    _page(chatgpt_export, "page_abc", "Design notes", "PAGE_BODY_MARKER and more.")
+    docs = [d for d in _cg(lexicon_tree) if d.extra.get("kind") == "page"]
+    assert len(docs) == 1, "the history and checkpoints must not each become a document"
+    d = docs[0]
+    assert d.path.endswith("#page=page_abc")
+    assert d.title == "Design notes"
+    assert "PAGE_BODY_MARKER" in _all_text(d)
+    assert d.extra["truncated"] is False
+
+
+def test_a_page_the_export_truncated_says_so(lexicon_tree, chatgpt_export):
+    """The export ships a page's text cut at a fixed length.
+
+    The remainder exists only as a CRDT binary this project cannot decode, so
+    the page is indexed as far as the export goes. Being findable and visibly
+    partial beats being absent -- but it has to be visible, or the document
+    quietly misrepresents the page.
+    """
+    from lexiconlocal.parsers.chatgpt import PAGE_TEXT_CAP
+    _page(chatgpt_export, "page_long", "Long page", "x" * PAGE_TEXT_CAP)
+    d = [x for x in _cg(lexicon_tree)
+         if x.extra.get("kind") == "page" and x.extra["page_id"] == "page_long"][0]
+    assert d.extra["truncated"] is True
+
+
+def test_the_new_shapes_leave_nothing_unrecognised(lexicon_tree, chatgpt_export):
+    """The survey is what turns an unread file into a loud report line."""
+    _group_chats(chatgpt_export, [{"id": "gc1", "name": "n", "messages":
+                                   [{"role": "user", "text": "something worth saying"}]}])
+    _page(chatgpt_export, "page_abc", "T", "body")
+    (chatgpt_export / "sites").mkdir()
+    (chatgpt_export / "sites" / "export_manifest.json").write_text(
+        '{"artifacts": [], "omissions": []}', encoding="utf-8")
+    (chatgpt_export / "conversation_summaries.json").write_text("[]", encoding="utf-8")
+
+    sv = chatgpt_parser.survey_batch(chatgpt_export)
+    assert sv["unknown"] == [], f"nothing should be unrecognised, got {sv['unknown']}"
+    assert "group_chats.json" in sv["parsed"]
+    assert any(x.startswith("pages/") for x in sv["parsed"])
+    assert any("sites/" in x for x in sv["skipped"])
+    assert any("conversation_summaries.json" in x for x in sv["skipped"])
+
+
 def test_a_directory_in_an_export_is_reported_not_stepped_over(
     lexicon_tree, chatgpt_export
 ):
@@ -211,12 +314,16 @@ def test_a_directory_in_an_export_is_reported_not_stepped_over(
     the survey walked past it without a word. A format change that arrives as
     a directory is still a format change.
     """
-    authored = chatgpt_export / "pages" / "page_abc" / "content"
-    authored.mkdir(parents=True)
-    (authored / "current.json").write_text('{"text": "a drafted document"}', encoding="utf-8")
+    # A directory this parser has never heard of. `pages/` was the real
+    # example and is now read, so the check uses a name that is still a
+    # genuine surprise -- the next format change will arrive under some name
+    # nobody has written down yet.
+    surprise = chatgpt_export / "voice_memos"
+    surprise.mkdir()
+    (surprise / "memo_001.json").write_text('{"text": "a spoken note"}', encoding="utf-8")
 
     sv = chatgpt_parser.survey_batch(chatgpt_export)
-    assert any(line.startswith("pages/") for line in sv["unknown"]), \
+    assert any(line.startswith("voice_memos/") for line in sv["unknown"]), \
         f"a new directory must be surfaced, got {sv['unknown']}"
     assert any("1 file(s)" in line for line in sv["unknown"])
 

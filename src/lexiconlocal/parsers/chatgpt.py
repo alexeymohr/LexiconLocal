@@ -61,6 +61,18 @@ PII_FILENAMES = {"user.json"}
 #: Files this parser reads.
 CONVERSATION_GLOB = "conversations*.json"
 ASSET_NAME_FILE = "conversation_asset_file_names.json"
+#: Group conversations. A separate file with a far simpler shape than
+#: `conversations-NNN.json`: a flat list of messages, no branch mapping.
+GROUP_CHATS_FILE = "group_chats.json"
+#: Authored documents, one directory each, with their own revision history.
+PAGES_DIR = "pages"
+#: How much of a page's text the export actually ships. The projection's
+#: search text is cut at this length -- the rest of the document exists only as
+#: a Yjs CRDT binary update inside a checkpoint, which cannot be read without a
+#: CRDT decoder this project does not carry. A page longer than this indexes up
+#: to the cut and records that it was cut, which is the same bargain the JSON
+#: document parser strikes with an oversized file.
+PAGE_TEXT_CAP = 4096
 
 #: Known files deliberately left out, with the reason the report prints. Being
 #: explicit here is what keeps `unknown` meaningful: a future export format
@@ -73,6 +85,7 @@ SKIP_REASONS: dict[str, str] = {
     "index.html": "HTML rendering of the same conversations (formerly chat.html) -- indexing it would double every thread",
     "THIRD_PARTY_NOTICES.txt": "licence text for the export viewer, no conversation content",
     "sectioned_conversations.json": "empty in every batch seen so far; sections carry no text of their own",
+    "conversation_summaries.json": "short summaries of conversations whose full text is already indexed",
     "ads.json": "empty bookkeeping",
     "export_manifest.json": "file listing, no content",
     ASSET_NAME_FILE: "asset id -> filename map, consumed inline rather than indexed",
@@ -380,6 +393,137 @@ def parse_conversations(
 
 
 # ---------------------------------------------------------------------------
+# group_chats.json
+# ---------------------------------------------------------------------------
+
+def parse_group_chats(path: Path, batch: str, root_key: str) -> Iterator[ParsedDoc]:
+    """Yield one document per group conversation.
+
+    A later addition to the export, and a much simpler shape than the sharded
+    conversations: messages are a flat list with a role and a text, with none
+    of the branch mapping that `conversations-NNN.json` needs. Keyed by the
+    chat's own id for the same reason conversations are -- a later export must
+    update the document rather than add a second copy of it.
+    """
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+    except (json.JSONDecodeError, OSError):
+        return
+    chats = data.get("chats") if isinstance(data, dict) else data
+    if not isinstance(chats, list):
+        return
+
+    mtime = path.stat().st_mtime
+    for i, chat in enumerate(chats):
+        if not isinstance(chat, dict):
+            continue
+        messages = chat.get("messages")
+        if not isinstance(messages, list) or not messages:
+            continue
+        chat_id = chat.get("id") or f"{path.name}-{i}"
+        name = chat.get("name") or f"ChatGPT group chat {chat_id}"
+
+        prose_out: list[str] = []
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            text = m.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            role = m.get("role") or "unknown"
+            prose_out.append(f"{role}: {text.strip()}")
+        if not prose_out:
+            continue
+
+        doc = _build(
+            path=f"{root_key}#group_chat={chat_id}",
+            title=str(name),
+            doc_date=_parse_date(chat.get("created_at")),
+            prose="\n\n".join(prose_out),
+            reasoning="",
+            mtime=mtime,
+            extra={
+                "tool": "chatgpt",
+                "group_chat_id": chat_id,
+                "kind": "group-chat",
+                "message_count": len(prose_out),
+                "member_count": len(chat.get("members") or []),
+                "export_file": str(path),
+                "batch": batch,
+                "updated_at": _parse_date(chat.get("updated_at")),
+            },
+        )
+        if doc is not None:
+            yield doc
+
+
+# ---------------------------------------------------------------------------
+# pages/
+# ---------------------------------------------------------------------------
+
+def parse_pages(batch_dir: Path, batch: str, root_key: str) -> Iterator[ParsedDoc]:
+    """Yield one document per authored page.
+
+    Each page is a directory: a projection of its current state, a revision
+    history, and checkpoints. Only the current state is indexed -- the history
+    is the same document in earlier form, and indexing every revision would
+    bury the page under its own drafts.
+
+    The projection carries the rendered text, which is why this needs no CRDT
+    decoder. It also truncates: see ``PAGE_TEXT_CAP``. A truncated page is
+    indexed as far as the export goes and says so in ``extra``, because being
+    findable and visibly partial beats being absent.
+    """
+    pages_root = batch_dir / PAGES_DIR
+    if not pages_root.is_dir():
+        return
+    for page_dir in sorted(d for d in pages_root.iterdir() if d.is_dir()):
+        current = page_dir / "content" / "current.json"
+        if not current.is_file():
+            continue
+        try:
+            data = json.loads(current.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        projection = data.get("projection") if isinstance(data, dict) else None
+        if not isinstance(projection, dict):
+            continue
+        text = projection.get("materialized_search_text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        page_id = projection.get("page_id") or page_dir.name
+        title = projection.get("title") or f"ChatGPT page {page_id}"
+        # The export gives no length for the whole document, so a text sitting
+        # exactly on the cap is the only signal that there was more.
+        truncated = len(text) >= PAGE_TEXT_CAP
+
+        try:
+            mtime = current.stat().st_mtime
+        except OSError:
+            mtime = None
+
+        doc = _build(
+            path=f"{root_key}#page={page_id}",
+            title=str(title),
+            doc_date=_parse_date(projection.get("updated_at")),
+            prose=text,
+            reasoning="",
+            mtime=mtime,
+            extra={
+                "tool": "chatgpt",
+                "page_id": page_id,
+                "kind": "page",
+                "truncated": truncated,
+                "export_file": str(current),
+                "batch": batch,
+            },
+        )
+        if doc is not None:
+            yield doc
+
+
+# ---------------------------------------------------------------------------
 # batch discovery
 # ---------------------------------------------------------------------------
 
@@ -439,6 +583,10 @@ def iter_exports(chatgpt_root: Path) -> Iterator[ParsedDoc]:
         label = batch_label(chatgpt_root, batch_dir)
         for f in sorted(batch_dir.glob(CONVERSATION_GLOB)):
             yield from parse_conversations(f, label, root_key, assets)
+        group_chats = batch_dir / GROUP_CHATS_FILE
+        if group_chats.is_file():
+            yield from parse_group_chats(group_chats, label, root_key)
+        yield from parse_pages(batch_dir, label, root_key)
 
 
 def survey_batch(batch_dir: Path, label: str | None = None) -> dict:
@@ -463,14 +611,22 @@ def survey_batch(batch_dir: Path, label: str | None = None) -> dict:
         # is not a file. An unrecognised directory is a format change exactly
         # as much as an unrecognised file, and reads the same way in the report.
         if p.is_dir():
-            unknown.append(f"{p.name}/ ({sum(1 for f in p.rglob('*') if f.is_file())} file(s))")
+            n = sum(1 for f in p.rglob("*") if f.is_file())
+            if p.name == PAGES_DIR:
+                pages = sum(1 for d in p.iterdir()
+                            if d.is_dir() and (d / "content" / "current.json").is_file())
+                parsed.append(f"{p.name}/ ({pages} page(s))")
+            elif p.name == "sites":
+                skipped.append(f"{p.name}/ (an empty export manifest; no page content)")
+            else:
+                unknown.append(f"{p.name}/ ({n} file(s))")
             continue
         if not p.is_file():
             continue
         name = p.name
         if name in PII_FILENAMES:
             excluded.append(name)
-        elif p.match(CONVERSATION_GLOB):
+        elif p.match(CONVERSATION_GLOB) or name == GROUP_CHATS_FILE:
             parsed.append(name)
         elif name in SKIP_REASONS:
             skipped.append(f"{name} ({SKIP_REASONS[name]})")
