@@ -67,6 +67,12 @@ ASSET_NAME_FILE = "conversation_asset_file_names.json"
 #: change shows up as an unrecognised file rather than a silent gap.
 SKIP_REASONS: dict[str, str] = {
     "chat.html": "155 MB rendering of the same conversations -- indexing it would double every thread",
+    # The same rendering, renamed between exports. Listed by both names: the
+    # old one is still correct for batches already archived, and leaving the
+    # new one out would report a known, deliberate omission as a surprise.
+    "index.html": "HTML rendering of the same conversations (formerly chat.html) -- indexing it would double every thread",
+    "THIRD_PARTY_NOTICES.txt": "licence text for the export viewer, no conversation content",
+    "sectioned_conversations.json": "empty in every batch seen so far; sections carry no text of their own",
     "ads.json": "empty bookkeeping",
     "export_manifest.json": "file listing, no content",
     ASSET_NAME_FILE: "asset id -> filename map, consumed inline rather than indexed",
@@ -448,7 +454,18 @@ def survey_batch(batch_dir: Path, label: str | None = None) -> dict:
     unknown: list[str] = []
     attachments = 0
     for p in sorted(batch_dir.iterdir()):
-        if not p.is_file() or p.name == ".DS_Store":
+        if p.name == ".DS_Store":
+            continue
+        # A directory used to be stepped over in silence, which put a hole in
+        # the only guarantee this function makes. The export grew directories:
+        # one holds authored documents with their own revision history, and
+        # nothing said so, because the survey looked at files and a directory
+        # is not a file. An unrecognised directory is a format change exactly
+        # as much as an unrecognised file, and reads the same way in the report.
+        if p.is_dir():
+            unknown.append(f"{p.name}/ ({sum(1 for f in p.rglob('*') if f.is_file())} file(s))")
+            continue
+        if not p.is_file():
             continue
         name = p.name
         if name in PII_FILENAMES:

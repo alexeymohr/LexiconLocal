@@ -200,6 +200,45 @@ def test_chatgpt_survey_excludes_pii_and_bulk_and_flags_nothing_unknown(
     assert sorted(sv["parsed"]) == ["conversations-000.json", "conversations-001.json"]
 
 
+def test_a_directory_in_an_export_is_reported_not_stepped_over(
+    lexicon_tree, chatgpt_export
+):
+    """The survey's one promise is that nothing goes unmentioned.
+
+    It kept that promise for files and quietly broke it for directories, which
+    held for as long as exports were flat. They are not: a later one carried a
+    directory of authored documents, each with its own revision history, and
+    the survey walked past it without a word. A format change that arrives as
+    a directory is still a format change.
+    """
+    authored = chatgpt_export / "pages" / "page_abc" / "content"
+    authored.mkdir(parents=True)
+    (authored / "current.json").write_text('{"text": "a drafted document"}', encoding="utf-8")
+
+    sv = chatgpt_parser.survey_batch(chatgpt_export)
+    assert any(line.startswith("pages/") for line in sv["unknown"]), \
+        f"a new directory must be surfaced, got {sv['unknown']}"
+    assert any("1 file(s)" in line for line in sv["unknown"])
+
+
+def test_the_renamed_html_rendering_is_a_known_omission_not_a_surprise(
+    lexicon_tree, chatgpt_export
+):
+    """`chat.html` became `index.html` between exports.
+
+    It is the same whole-corpus rendering and skipping it is still right -- but
+    only the old name was listed, so the new one surfaced as unrecognised. Both
+    names stay listed: batches already archived carry the old one, and a
+    deliberate omission must not be reported as a surprise.
+    """
+    (chatgpt_export / "index.html").write_text("<html>every thread again</html>",
+                                               encoding="utf-8")
+    sv = chatgpt_parser.survey_batch(chatgpt_export)
+    assert "index.html" not in sv["unknown"]
+    assert any("index.html" in line for line in sv["skipped"])
+    assert "index.html" not in sv["parsed"]
+
+
 def test_chatgpt_pii_and_html_never_reach_a_document(lexicon_tree, chatgpt_export):
     blob = "\n".join(_all_text(d) for d in _cg(lexicon_tree))
     assert "nobody@example.com" not in blob
