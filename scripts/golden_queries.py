@@ -119,42 +119,82 @@ def _golden_seed(offset_days: int = 0) -> str:
     return (date.today() - timedelta(days=offset_days)).isoformat()
 
 
-def generate_absent_probes(
-    seed: str | None = None, count: int = ABSENT_PROBE_COUNT
-) -> list[str]:
-    """Fresh absent-topic probes: deterministic for one seed, disposable across seeds.
+#: Words per probe.
+PROBE_WORDS = 4
 
-    If a phrase generated today does leak into some future document, it costs
-    nothing -- tomorrow's seed draws a different combination, and today's leak
-    is just noise to it. That is the property a fixed list never had.
+#: How many results a probe is tested against when deciding whether its topic
+#: is already in the corpus. The widest page any check below asks for, so a
+#: probe judged absent here is absent for every one of them.
+PROBE_RESULTS = 5
+
+
+def probe_candidates(seed: str | None = None) -> list[str]:
+    """Every draw this seed can make, in the order they should be tried.
+
+    Deterministic for one seed, disposable across seeds. If a phrase generated
+    today does leak into some future document it costs nothing -- tomorrow's
+    seed draws a different combination, and today's leak is just noise to it.
+    That is the property a fixed list never had.
+
+    `select_absent_probes` is what the suite calls. This returns candidates,
+    not probes: whether a draw can stand in for an absent topic depends on
+    what the corpus holds, and that cannot be known without asking the index.
+
+    Round-major, and deliberately so: the first `len(_PROBE_VOCAB)` candidates
+    are one per category, which keeps the topical spread the one-per-category
+    draw was chosen for. The later rounds are a reserve, reached only when
+    earlier candidates turn out to be in the corpus already -- so on a clean
+    index this behaves exactly as the original draw did, and the reserve costs
+    nothing until it is needed.
+
+    Rounds are disjoint within a category: no word appears in two candidates
+    from the same category, so a reserve draw is a genuinely different topic
+    sample and not a reshuffle of a draw already rejected.
+
+    One thing this gives up: `LEXICON_GOLDEN_SEED` no longer reproduces the
+    probes of a run from before this change, because the order of draws from
+    the generator moved. Probes are disposable by design, so a stale log is
+    read for its printed probes rather than regenerated.
     """
     rng = random.Random(seed if seed is not None else _golden_seed())
-    categories = rng.sample(sorted(_PROBE_VOCAB), k=min(count, len(_PROBE_VOCAB)))
-    probes = []
+    categories = rng.sample(sorted(_PROBE_VOCAB), k=len(_PROBE_VOCAB))
+    pools: dict[str, list[str]] = {}
     for cat in categories:
-        words = rng.sample(_PROBE_VOCAB[cat], k=4)
-        rng.shuffle(words)
-        probes.append(" ".join(words))
-    return probes
+        pool = list(_PROBE_VOCAB[cat])
+        rng.shuffle(pool)
+        pools[cat] = pool
+    rounds = min(len(p) for p in pools.values()) // PROBE_WORDS
+    return [
+        " ".join(pools[cat][r * PROBE_WORDS:(r + 1) * PROBE_WORDS])
+        for r in range(rounds)
+        for cat in categories
+    ]
 
-#: A probe whose terms are this well covered by a real chunk has leaked into the
-#: corpus wholesale and can no longer stand in for an absent topic at all.
-PROBE_COMPROMISED_COVERAGE = 0.8
-
-#: Below PROBE_COMPROMISED_COVERAGE but at or above this, a probe's score is
-#: legitimately lifted by a partial term match rather than by an engine
-#: defect, so the score-ratio assertion is skipped for it (the confidence
-#: assertion still runs -- it is checked against a present-topic reference
-#: near 1.0, a bar partial overlap does not come close to).
+#: A probe this well covered by a real chunk is a topic the corpus has, and so
+#: is no use as a probe for a topic it has not. It is not admitted.
 #:
-#: Found live, not theorised: two adjacent daily seeds redrew the same
-#: category (textile_crafts) and shared two of four words ("tabby",
-#: "mordant") with a probe deliberately leaked into a scratch doc for the
-#: isolation test below. Coverage landed at 0.50 -- nowhere near compromised,
-#: but enough to lift the score past the 60%-of-present bar and fail a check
-#: that had nothing to do with retrieval quality. A 12-word pool made this
-#: likely; the pools were widened to 18 afterward, and this tier is the
-#: belt-and-braces for whatever headroom that does not cover.
+#: Found live, not theorised: two adjacent daily seeds redrew the same category
+#: and shared two of four words with a probe deliberately leaked into a scratch
+#: doc for the isolation test below. Coverage landed at 0.50 -- enough to lift
+#: the score past the 60%-of-present bar and fail a check that had nothing to
+#: do with retrieval quality. A 12-word pool made this likely; the pools were
+#: widened to 18 afterward.
+#:
+#: This used to be the lower of two tiers, and a probe at or above it was kept
+#: but had its score-ratio assertion waived. That handled one leaked phrase and
+#: could not handle the real thing. The vocabulary is maintained in this file,
+#: this file is indexed, and sessions editing it are archived and indexed too,
+#: so the pool is in the corpus by construction: one chunk held 51 of the 144
+#: words, spread across all eight categories. Over 28 seeds, 71% of probes
+#: cleared this bar and were waived, and on 14% of seeds every probe was --
+#: which left GQ4b with nothing to calibrate against and GQ4's score-ratio
+#: assertion never once running. Both reported fine. A waiver that fires on
+#: most probes is not a waiver, it is the behaviour.
+#:
+#: So the tiers collapsed into this one, and it decides admission rather than
+#: leniency: a probe whose topic the corpus holds is replaced, not excused.
+#: `select_absent_probes` draws from a reserve until it has clean ones, and
+#: MIN_USABLE_PROBES is what fails loudly when it cannot.
 PROBE_ELEVATED_COVERAGE = 0.4
 
 #: Absent topics are judged **relative to a present-topic reference**, never
@@ -178,6 +218,43 @@ def _probe_coverage(searcher: Searcher, query: str, result) -> float:
         "SELECT text FROM chunks WHERE id=?", (result.chunk_id,)
     ).fetchone()
     return _lexical_coverage(query, row["text"]) if row else 0.0
+
+
+def probe_is_absent(searcher: Searcher, query: str) -> tuple[bool, float]:
+    """Whether the corpus lacks *query*'s topic, and the coverage that says so."""
+    res = searcher.search(query, limit=PROBE_RESULTS)
+    coverage = max((_probe_coverage(searcher, query, r) for r in res), default=0.0)
+    return coverage < PROBE_ELEVATED_COVERAGE, coverage
+
+
+def select_absent_probes(
+    searcher: Searcher, seed: str | None = None, count: int = ABSENT_PROBE_COUNT
+) -> tuple[list[str], list[tuple[str, float]]]:
+    """The first *count* candidates whose topic the corpus does not already hold.
+
+    Returns them with the candidates passed over, so the suite can print what
+    it rejected: a rising reject count is the corpus absorbing the vocabulary,
+    which is worth seeing before it exhausts the reserve.
+
+    **This looks only at whether the probe's words are in the corpus. It never
+    looks at what the engine scored them, and it must not be changed to.**
+    Selecting a probe because the corpus does not cover its topic is the
+    definition of an absent-topic probe. Selecting one because the engine
+    happened to score it the way the assertion wants would be choosing the
+    evidence to fit the verdict, and the checks downstream would pass on every
+    corpus and mean nothing on any of them. The whole value of this suite is
+    that it can come back red.
+    """
+    probes: list[str] = []
+    rejected: list[tuple[str, float]] = []
+    for query in probe_candidates(seed):
+        if len(probes) == count:
+            break
+        absent, coverage = probe_is_absent(searcher, query)
+        (probes if absent else rejected).append(
+            query if absent else (query, coverage)
+        )
+    return probes, rejected
 
 FAILURES: list[str] = []
 CHECKS = 0
@@ -374,8 +451,12 @@ def main() -> int:
     # --- GQ4 ----------------------------------------------------------------
     heading("4. Absent topics must not score like present ones")
     absent_seed = _golden_seed()
-    absent_probes = generate_absent_probes(absent_seed)
-    print(f"      seed: {absent_seed}  ({len(absent_probes)} probes generated fresh)")
+    absent_probes, rejected_probes = select_absent_probes(s, absent_seed)
+    print(f"      seed: {absent_seed}  ({len(absent_probes)} probes usable, "
+          f"{len(rejected_probes)} drawn and replaced because the corpus "
+          f"already holds the topic)")
+    for q, cov in rejected_probes:
+        print(f"      replaced (coverage {cov:.2f})  {q[:46]}")
     present = s.search(ref_query, limit=1) if ref_query else []
     present_score = present[0].score if present else 0.0
     present_conf = present[0].confidence if present else 0.0
@@ -394,33 +475,17 @@ def main() -> int:
             continue
         coverage = max(_probe_coverage(s, q, r) for r in res)
         top = res[0]
-        if coverage >= PROBE_COMPROMISED_COVERAGE:
-            # Not a search-quality failure: this specific combination now
-            # genuinely exists in the corpus (a freak collision, or a phrase
-            # quoted somewhere against the CLAUDE.md rule) and can no longer
-            # stand in for an absent topic today. Tomorrow's seed draws a
-            # different combination regardless.
-            print(f"      COMPROMISED PROBE (coverage {coverage:.2f}) — {q[:46]}")
-            continue
         usable += 1
         print(f"      absent  [{top.score:.4f}] conf={top.confidence:.2f} "
               f"cov={coverage:.2f}  {q[:46]}")
-        if coverage >= PROBE_ELEVATED_COVERAGE:
-            # A partial term match (half or more of the probe's words appear
-            # in this chunk) legitimately lifts a fused score -- that is the
-            # engine doing its job, not a ranking defect -- so the score-ratio
-            # assertion below would be testing the vocabulary, not retrieval.
-            # The confidence assertion still runs: it is judged against a
-            # present-topic reference near 1.0, which partial overlap alone
-            # does not approach.
-            print(f"        elevated coverage ({coverage:.2f}) from partial term "
-                  f"overlap -- score-ratio assertion skipped for this probe")
-        else:
-            limit = present_score * ABSENT_SCORE_MAX_FRACTION_OF_PRESENT
-            check(f"scores well below the present reference: {q[:30]}",
-                  top.score < limit,
-                  f"absent={top.score:.4f} must be < {limit:.4f} "
-                  f"({ABSENT_SCORE_MAX_FRACTION_OF_PRESENT:.0%} of present {present_score:.4f})")
+        # Both assertions run on every probe. There is no waiver tier any
+        # more: a probe the corpus covers never reaches here, having been
+        # replaced at selection, so there is nothing left to excuse.
+        limit = present_score * ABSENT_SCORE_MAX_FRACTION_OF_PRESENT
+        check(f"scores well below the present reference: {q[:30]}",
+              top.score < limit,
+              f"absent={top.score:.4f} must be < {limit:.4f} "
+              f"({ABSENT_SCORE_MAX_FRACTION_OF_PRESENT:.0%} of present {present_score:.4f})")
         check(f"less confident than the present reference: {q[:28]}",
               top.confidence < present_conf,
               f"absent conf={top.confidence:.2f} vs present {present_conf:.2f}")
@@ -429,11 +494,22 @@ def main() -> int:
         print(f"      present [{present_score:.4f}] conf={present_conf:.2f}  (reference)")
         check("present-topic reference is itself confident", present_conf >= 0.8,
               f"confidence={present_conf:.2f}")
-        check(f"at least {MIN_USABLE_PROBES} absent probes were usable ({usable}/{len(absent_probes)})",
-              usable >= MIN_USABLE_PROBES,
-              "the absent-topic check has gone vacuous -- belt-and-braces against a "
-              "freak collision in generate_absent_probes(); investigate if this fires",
-              detail_on_pass=False)
+    # Outside `if present`, because this is the one thing that must be said
+    # whether or not a present reference answered: without enough probes the
+    # absent-topic checks and the calibration below are both vacuous, and a
+    # vacuous check reads exactly like a passing one.
+    check(f"at least {MIN_USABLE_PROBES} absent probes were usable "
+          f"({len(absent_probes)} found, {len(rejected_probes)} replaced)",
+          len(absent_probes) >= MIN_USABLE_PROBES,
+          f"the reserve of {len(probe_candidates(absent_seed))} candidate draws was "
+          "exhausted without finding enough topics the corpus does not cover, so "
+          "GQ4 and GQ4b below have nothing to measure. Widen _PROBE_VOCAB rather "
+          "than lowering the bar -- but know that it buys headroom and not a cure: "
+          "the pool is maintained in this file, this file is indexed, and the "
+          "session that widens it is archived with the new words in it. Tolerating "
+          "contamination by replacing probes is the durable mechanism; this check "
+          "is what says when even that has run out",
+          detail_on_pass=False)
 
     # --- GQ4b ---------------------------------------------------------------
     # The MCP banner (Phase 5 D3) fires on an absolute number, and this corpus
@@ -442,19 +518,17 @@ def main() -> int:
     # the banner is either crying wolf or has gone silent.
     heading("4b. The absent-corpus banner is still calibrated (Phase 5 D3)")
     absent_medians, present_medians = [], []
-    for q in absent_probes:  # same generated set as GQ4 -- one seed, one run
-        res = s.search(q, limit=5)
-        if not res:
-            absent_medians.append(0.0)
-            continue
-        if max(_probe_coverage(s, q, r) for r in res) >= PROBE_ELEVATED_COVERAGE:
-            # Same tier as GQ4: partial term overlap is not a clean absence
-            # signal either, and this calibration is only meaningful over
-            # probes the corpus genuinely does not cover.
-            continue
-        absent_medians.append(median_confidence(res))
+    for q in absent_probes:  # same selected set as GQ4 -- one seed, one run
+        # No discarding here any more. This loop used to drop a probe whose
+        # coverage was elevated, which on most seeds meant dropping all of
+        # them and calibrating against nothing -- and it said so only by
+        # skipping, which reads as "fine". Selection now guarantees every
+        # probe is one the corpus does not cover, and MIN_USABLE_PROBES above
+        # fails when it cannot deliver that.
+        res = s.search(q, limit=PROBE_RESULTS)
+        absent_medians.append(median_confidence(res) if res else 0.0)
     for q in checks.get("present_queries") or ([ref_query] if ref_query else []):
-        res = s.search(q, limit=5)
+        res = s.search(q, limit=PROBE_RESULTS)
         if res:
             present_medians.append(median_confidence(res))
 
@@ -473,11 +547,20 @@ def main() -> int:
               f"worst present median {worst_present:.2f} < "
               f"{CONFIDENCE_ABSENT_MEDIAN:.2f} — the banner is crying wolf",
               detail_on_pass=False)
-    else:
+    elif not present_medians:
         # On a fresh or tiny corpus there may be no present query that answers
         # yet. That is not a regression in the banner; it is an empty corpus.
-        skip("banner calibration", "no present query answered, or no usable absent probe; "
+        # This is the *only* remaining reason to skip: the absent half of the
+        # calibration can no longer go quiet, because MIN_USABLE_PROBES fails
+        # instead.
+        skip("banner calibration", "no present query answered; "
              "fill in present_queries in golden/checks.yaml")
+    else:
+        # Unreachable while MIN_USABLE_PROBES holds -- stated rather than left
+        # as a silent fall-through, because a silent fall-through is how this
+        # check went quiet in the first place.
+        check("banner calibration has absent probes to measure", False,
+              "no absent median was computed although probes were selected")
 
     # --- GQ5 ----------------------------------------------------------------
     pf = checks.get("project_filter") or {}
