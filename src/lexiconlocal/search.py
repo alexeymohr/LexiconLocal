@@ -97,6 +97,56 @@ BOOSTS: dict[str, float] = {
 _QUOTED = re.compile(r'"([^"]+)"')
 _IDENTIFIERISH = re.compile(r"^[\w./\\-]*[/.\\_][\w./\\-]*$")
 
+#: Words dropped from the lexical leg's ``OR`` expression.
+#:
+#: The leg ORs the query's terms, so the set of rows FTS5 must rank is the
+#: union of every term's postings -- and one everyday word decides that union
+#: on its own. Measured on the largest corpus here: a six-word natural question
+#: put 77.9% of all chunks into the union and cost 142 ms to rank bare, 250-310
+#: ms behind the filter join, which is most of a 500 ms budget spent before the
+#: vector leg starts. Two words did it: one matched 75% of chunks and another
+#: 43%, against 1.9% for the two words the question is actually about.
+#:
+#: This does change ranking, and the first draft of this comment claimed it
+#: would not. Measured, it does: across 8 natural questions over the whole
+#: corpus and the 12 largest projects, every one of 104 query/scope pairs
+#: returned a different page, up to a page with nothing in common. BM25 scores
+#: each matched term, so a chunk that merely also contained a function word was
+#: being scored for containing it.
+#:
+#: What the measurement says about the direction: on those same 104 pairs the
+#: share of the question's *carrying* words actually present in a returned
+#: chunk rose on all 8 questions, 0.511 to 0.559 on average. Mean reported
+#: confidence fell on 6 of 8 (0.733 to 0.683) -- not a loss of relevance but
+#: `_lexical_coverage` counting function words as covered terms, so a page that
+#: contains fewer of them scores lower on a measure that should never have
+#: rewarded them. That inflation is a separate defect and is not fixed here;
+#: it decides the ABSENT_BANNER and so cannot move without re-measuring
+#: `CONFIDENCE_ABSENT_MEDIAN`. The golden suite's result pages and scores came
+#: back byte-identical either way, which is the narrower claim this rests on:
+#: the queries an operator's checks are built from do not move.
+#:
+#: Deliberately a fixed list and not a corpus measurement. A document-frequency
+#: cutoff would adapt, but it would also make the same query mean different
+#: things on two installs and change silently as the corpus grew -- and it
+#: would need `fts5vocab` on the query path to find out. This set is the
+#: closed-class English vocabulary: articles, pronouns, prepositions,
+#: conjunctions, auxiliaries, and the question words that open a natural
+#: query. None of them is ever what a search is about.
+_STOPWORDS = frozenset("""
+a an the this that these those there here
+i me my we us our you your he him his she her it its they them their
+is are was were be been being am
+do does did done doing have has had having
+can could shall should will would may might must
+of in on at to from by for with about into over under between through
+during before after above below up down out off again further than
+and or but if then else so because as while nor not no
+what which who whom whose when where why how
+all any both each few more most other some such only own same too very
+s t don
+""".split())
+
 #: Reciprocal rank fusion is purely ordinal: the top hit for *any* query scores
 #: the same whether it is a perfect match or the least-bad of fifty irrelevant
 #: chunks. Left alone that means a query about a topic the corpus has never
@@ -355,10 +405,20 @@ def _fts_query(query: str) -> str:
 
     Quoted phrases stay phrases. Bare tokens that look like paths or symbols
     are quoted so FTS5's tokenizer cannot split them into meaningless pieces.
+
+    Everyday words are dropped, because the expression is an ``OR`` and one of
+    them can put most of the corpus into the set FTS5 has to rank -- see
+    `_STOPWORDS`. Only bare tokens are eligible: a stopword inside a quoted
+    phrase, or one glued into an identifier, is part of a string the user asked
+    for exactly and is kept. If the query turns out to be nothing but
+    stopwords, they are all kept rather than searched for nothing: slow beats
+    empty, and a question that really is only common words has no other terms
+    to stand on.
     """
     phrases = _QUOTED.findall(query)
     rest = _QUOTED.sub(" ", query)
     terms: list[str] = [f'"{p}"' for p in phrases if p.strip()]
+    bare: list[str] = []
     for tok in re.split(r"\s+", rest):
         tok = tok.strip()
         if not tok:
@@ -371,7 +431,11 @@ def _fts_query(query: str) -> str:
         else:
             safe = re.sub(r'["*]', "", cleaned)
             if safe:
-                terms.append(safe)
+                bare.append(safe)
+    carrying = [t for t in bare if t.lower() not in _STOPWORDS]
+    # Phrases and identifiers already carry the query on their own, so bare
+    # stopwords beside them are dropped even when nothing else is bare.
+    terms.extend(carrying if (carrying or terms) else bare)
     return " OR ".join(terms) if terms else '""'
 
 

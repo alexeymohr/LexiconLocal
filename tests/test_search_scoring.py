@@ -181,3 +181,65 @@ def test_confidence_bands_are_ordered_and_within_the_scale():
     )
 
     assert MIN_CONFIDENCE < CONFIDENCE_ABSENT_MEDIAN < CONFIDENCE_COVERED <= 1.0
+
+
+# --- the lexical leg's MATCH expression -------------------------------------
+#
+# The expression is an OR, so its cost is the union of its terms' postings and
+# a single everyday word decides that union alone. On the largest corpus here a
+# six-word natural question swept 77.9% of all chunks into the ranking and
+# spent most of a 500 ms budget there before the vector leg began.
+
+
+def test_a_natural_question_searches_only_its_carrying_words():
+    from lexiconlocal.search import _fts_query
+
+    expr = _fts_query("what decisions and constraints govern this")
+    assert expr == "decisions OR constraints OR govern"
+
+
+def test_an_everyday_word_cannot_widen_the_match_on_its_own():
+    """The defect, stated as a property: no term may be a corpus-wide one."""
+    from lexiconlocal.search import _STOPWORDS, _fts_query
+
+    for question in (
+        "how do we isolate a track bounce",
+        "why is the index rebuilt from scratch",
+        "what are the constraints on the archive",
+    ):
+        terms = _fts_query(question).split(" OR ")
+        assert terms, question
+        assert not [t for t in terms if t.lower() in _STOPWORDS], question
+
+
+def test_a_quoted_phrase_keeps_the_everyday_words_inside_it():
+    from lexiconlocal.search import _fts_query
+
+    assert _fts_query('"the index is disposable"') == '"the index is disposable"'
+
+
+def test_an_identifier_is_never_mistaken_for_an_everyday_word():
+    from lexiconlocal.search import _fts_query
+
+    expr = _fts_query("where does src/do/this.py write")
+    assert '"src/do/this.py"' in expr
+    assert "where" not in expr
+
+
+def test_a_phrase_does_not_drag_loose_everyday_words_along():
+    from lexiconlocal.search import _fts_query
+
+    assert _fts_query('what about "append only"') == '"append only"'
+
+
+def test_a_question_of_nothing_but_everyday_words_still_searches_them():
+    """Slow beats empty: such a query has no other terms to stand on."""
+    from lexiconlocal.search import _fts_query
+
+    assert _fts_query("what is this") == "what OR is OR this"
+
+
+def test_an_empty_query_still_produces_a_valid_match_expression():
+    from lexiconlocal.search import _fts_query
+
+    assert _fts_query("   ") == '""'
